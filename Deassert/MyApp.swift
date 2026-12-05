@@ -3,6 +3,12 @@ import IOKit.pwr_mgt
 import ServiceManagement
 import UniformTypeIdentifiers
 
+/// Colors used in more than one place.
+enum Theme {
+    /// The green of the "overridden" icons in the menu and of the switches in Preferences.
+    static let green = NSColor.systemGreen
+}
+
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static func main() {
@@ -20,43 +26,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var cachedSystemLimit: Int?
     private var lastSystemLimitCheck = Date.distantPast
 
-    private let toggleItem = NSMenuItem(title: "Turn Off Deassert", action: #selector(toggleEnabled), keyEquivalent: "")
+    // Every row in the menu is a custom view (see MenuTextRow), so the text of all of them lines up and the
+    // padding around the menu can be set in MenuLayout. The items below only hold those views.
+    private let emptyRow = MenuTextRow(title: "Nothing is keeping the display on", clickable: false)
+    private let settingsRow = MenuTextRow(title: "Preferences")
+    private let quitRow = MenuTextRow(title: "Quit")
     // Only shown when the list is empty. When there are rows it's hidden and the rows go right below it.
-    private let emptyNote = NSMenuItem(title: "Nothing is keeping the display on", action: nil, keyEquivalent: "")
+    private let emptyNote = NSMenuItem()
     private var holderRows: [NSMenuItem] = []   // rows below emptyNote, rebuilt each time the menu opens
     private var entries: [HolderEntry] = []      // what the list shows, in the order of the rows
     private var rowViews: [HolderRowView] = []   // the views in holderRows, in the same order
-    private let settingsItem = NSMenuItem(title: "Preferences", action: #selector(showSettings), keyEquivalent: "")
-
-    // Always starts on when the app opens; deliberately not saved between launches.
-    private var enabled = true {
-        didSet { updateIcon() }
-    }
+    private let settingsItem = NSMenuItem()
+    private let quitItem = NSMenuItem()
 
     // macOS's own power daemon. Its display hold is a "proxy to delay display off", part of how macOS
     // itself times the display, so there's nothing for anyone to override and it's left out of the
     // list. It's only hidden: like any other hold, Deassert still waits for it. Names are lowercase.
     private let hiddenFromList: Set<String> = ["powerd"]
 
-    // Holds the user has chosen to override: when one of them asks to keep the display on,
-    // Deassert sleeps the display anyway. Stored by the name of the process that holds it.
-    // Starts empty; click a row in the menu to add one (or click it again to remove it).
-    private var overriddenProcesses: [String] {
-        get { defaults.stringArray(forKey: "overriddenProcesses") ?? [] }
-        set { defaults.set(newValue, forKey: "overriddenProcesses") }
-    }
-
-    // "Deassert everything by default" (Settings). When on, every hold is overridden unless it is on the
-    // allowed list below, so the list works the other way around: clicking a row in the menu, or
-    // adding an app in Settings, makes that app keep the display on again. Off by default.
-    private var overrideAll: Bool {
-        get { defaults.bool(forKey: "overrideAllByDefault") }
-        set { defaults.set(newValue, forKey: "overrideAllByDefault") }
-    }
-
-    // The allowed list: names of apps (or processes) that may keep the display on while
-    // "deassert everything" is on. Kept separately from overriddenProcesses, so switching the
-    // setting off and on again doesn't lose either list.
+    // The allowed list: names of apps (or processes) that may keep the display on. Everything else that
+    // asks to keep it on is overridden: Deassert sleeps the display anyway. Clicking a row in the menu,
+    // or adding an app in Preferences, puts it on the list; clicking it again takes it off.
     private var respectedProcesses: [String] {
         get { defaults.stringArray(forKey: "respectedProcesses") ?? [] }
         set { defaults.set(newValue, forKey: "respectedProcesses") }
@@ -67,8 +57,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settings: SettingsWindow {
         if let existing = settingsWindow { return existing }
         let created = SettingsWindow(
-            getOverrideAll: { [unowned self] in self.overrideAll },
-            setOverrideAll: { [unowned self] in self.overrideAll = $0 },
             getAllowed: { [unowned self] in self.respectedProcesses },
             setAllowed: { [unowned self] in self.respectedProcesses = $0 })
         settingsWindow = created
@@ -76,6 +64,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        // Earlier versions had a "deassert everything" switch and a second, hidden list of overridden
+        // holds. Both are gone, so what they saved is cleared and nothing is left acting out of sight.
+        defaults.removeObject(forKey: "overriddenProcesses")
+        defaults.removeObject(forKey: "overrideAllByDefault")
+
         // Square item that matches the menu bar's thickness.
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.imageScaling = .scaleProportionallyDown
@@ -85,20 +78,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false   // we decide which items are greyed out
 
-        toggleItem.target = self
-        menu.addItem(toggleItem)
+        func add(_ item: NSMenuItem, view: NSView) {
+            item.view = view
+            menu.addItem(item)
+        }
+
+        settingsRow.onClick = { [unowned self] in self.showSettings() }
+        quitRow.onClick = { NSApp.terminate(nil) }
+
+        add(NSMenuItem(), view: MenuSpacerView())   // extra room above the first row
 
         // Whatever is keeping the display on is inserted right below emptyNote each time the menu opens.
-        menu.addItem(.separator())
-        emptyNote.isEnabled = false
         emptyNote.isHidden = true
-        menu.addItem(emptyNote)
+        add(emptyNote, view: emptyRow)
 
         menu.addItem(.separator())
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
-        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
+        add(settingsItem, view: settingsRow)
+        add(quitItem, view: quitRow)
+        add(NSMenuItem(), view: MenuSpacerView())   // and below the last one
         statusItem.menu = menu
 
         timer = Timer.scheduledTimer(timeInterval: 15, target: self, selector: #selector(tick),
@@ -141,18 +138,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var blocksDisplay: Bool { kind.contains("DisplaySleep") }
     }
 
-    /// Whether Deassert sleeps the display anyway for this hold. Normally that's only for the ones you
-    /// clicked. With "deassert everything" on, it's all of them except the ones on the allowed list.
+    /// Whether Deassert sleeps the display anyway for this hold: all of them, except the ones on the allowed list.
     private func isOverridden(_ owner: String, app: String? = nil) -> Bool {
-        if overrideAll {
-            // macOS's own power daemon is always waited for (see hiddenFromList).
-            if hiddenFromList.contains(owner.lowercased()) { return false }
-            return !respectedProcesses.contains { name in
-                name.caseInsensitiveCompare(owner) == .orderedSame
-                    || (app.map { name.caseInsensitiveCompare($0) == .orderedSame } ?? false)
-            }
+        // macOS's own power daemon is always waited for (see hiddenFromList).
+        if hiddenFromList.contains(owner.lowercased()) { return false }
+        return !respectedProcesses.contains { name in
+            name.caseInsensitiveCompare(owner) == .orderedSame
+                || (app.map { name.caseInsensitiveCompare($0) == .orderedSame } ?? false)
         }
-        return overriddenProcesses.contains { $0.caseInsensitiveCompare(owner) == .orderedSame }
     }
 
     /// The name of the app a process belongs to, from where its program lives: a helper deep inside
@@ -176,8 +169,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         var found: [Assertion] = []
         for (pid, list) in dict {
-            // Only needed in "deassert everything" mode, where the allowed list can name whole apps.
-            let app = overrideAll ? appName(forPid: pid) : nil
+            // The allowed list can name a whole app, so each process is matched to the app it runs in.
+            let app = appName(forPid: pid)
             for a in list {
                 let owner = a["Process Name"] as? String ?? "Unknown"
                 let kind = a["AssertType"] as? String ?? ""
@@ -199,7 +192,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func tick() {
-        guard enabled else { return }
         let idle = idleSeconds()
         guard idle >= 60 else { return }    // skip further checks during normal interactive use
         // Cheapest check first: nothing to do if the display is already off.
@@ -257,11 +249,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return image
     }
 
-    // "deassert.on" and "deassert.off" are the names of the symbols in the asset catalog.
-    private lazy var menuBarIconOn: NSImage? = makeMenuBarIcon(
+    // "deassert.on" is the name of the symbol in the asset catalog.
+    private lazy var menuBarIcon: NSImage? = makeMenuBarIcon(
         from: loadArtwork(named: "deassert.on", fallback: "moon.zzz.fill"), description: "Deassert")
-    private lazy var menuBarIconOff: NSImage? = makeMenuBarIcon(
-        from: loadArtwork(named: "deassert.off", fallback: "moon.zzz"), description: "Deassert off")
 
     /// Small icons in the left margin of each list row: "deassert.overridden" for something that is
     /// overridden and "deassert.notoverridden" for something that isn't. Until those exist in the asset
@@ -273,8 +263,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return RowIcon(art)
     }
     /// How big the row icons are. The drawing ends up a bit under this many points wide (about 0.75
-    /// of it), and the room for it is about 18 points: the text starts 30 points in, the icon
-    /// starts 8 points in, and it needs a gap before the text. So 24 is about the biggest that fits;
+    /// of it), and the room for it is about 18 points: the text starts 42 points in, the icon
+    /// starts 20 points in, and it needs a gap before the text (see MenuLayout). So 24 is about the biggest that fits;
     /// anything wider is shrunk to fit. The line thickness grows with the size, so a bigger icon
     /// may want lighter weights below.
     private let rowIconPointSize: CGFloat = 24
@@ -284,17 +274,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// can be tuned on its own.
     private let rowIconWeightOverridden: NSFont.Weight = .light
     private let rowIconWeightNotOverridden: NSFont.Weight = .light
-    private lazy var rowIconOverridden: RowIcon? = rowIcon("deassert.overridden", color: .systemGreen, weight: rowIconWeightOverridden)
+    private lazy var rowIconOverridden: RowIcon? = rowIcon("deassert.overridden", color: Theme.green, weight: rowIconWeightOverridden)
     private lazy var rowIconNotOverridden: RowIcon? = rowIcon("deassert.notoverridden", color: .systemRed, weight: rowIconWeightNotOverridden)
     private lazy var rowIconHeight: CGFloat =
         max(rowIconOverridden?.visible.height ?? 0, rowIconNotOverridden?.visible.height ?? 0)
 
     private func updateIcon() {
-        let icon = enabled ? menuBarIconOn : menuBarIconOff
+        let icon = menuBarIcon
         statusItem?.button?.image = icon
         // Safety net: never leave the menu bar item invisible (and impossible to quit).
         statusItem?.button?.title = icon == nil ? "D" : ""
-        toggleItem.title = enabled ? "Turn Off Deassert" : "Turn On Deassert"
     }
 
     // MARK: - Menu
@@ -366,14 +355,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rowContent(slot: Int) -> HolderRowView.Content {
         let entry = entries[slot]
         let overridden = isOverridden(entry.name, app: entry.app)
-        let hint: String
-        if overridden {
-            hint = overrideAll ? "The display sleeps anyway. Click to allow it to keep the display on."
-                               : "Overridden: the display sleeps anyway. Click to stop overriding."
-        } else {
-            hint = overrideAll ? "Allowed to keep the display on. Click to sleep the display anyway."
-                               : "Keeping the display on. Click to sleep the display anyway."
-        }
+        // Clicking adds or removes the whole app, so the hint names it.
+        let name = entry.app ?? entry.name
+        let hint = overridden
+            ? "The display sleeps anyway. Click to add \(name) to the allowed list."
+            : "Allowed to keep the display on. Click to remove \(name) from the allowed list."
         return (title: entry.name, reason: entry.reason, hint: hint, overridden: overridden,
                 dimmed: false, icon: overridden ? rowIconOverridden : rowIconNotOverridden)
     }
@@ -390,11 +376,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastSystemLimitCheck = .distantPast   // so the next check uses your current sleep settings
 
         rebuildHoldersSection(in: menu, currentAssertions())
+
+        for row in [emptyRow, settingsRow, quitRow] { row.clearHover() }
     }
 
     func menuDidClose(_ menu: NSMenu) { MenuTooltip.shared.hide() }
-
-    @objc private func toggleEnabled() { enabled.toggle() }
 
     @objc private func showSettings() {
         activateApp()
@@ -406,41 +392,165 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
     }
 
-    /// Clicking a row adds it to (or removes it from) the overrides, or with "deassert everything" on,
-    /// to (or from) the allowed list. The allowed list is by app, so allowing one of Chrome's helpers allows Chrome.
+    /// Clicking a row adds it to (or removes it from) the allowed list. The list is by app, so
+    /// allowing one of Chrome's helpers allows Chrome.
     private func toggleOverride(_ entry: HolderEntry) {
         let owner = entry.name
-        if overrideAll {
-            var allowed = respectedProcesses
-            let before = allowed.count
-            allowed.removeAll { name in
-                name.caseInsensitiveCompare(owner) == .orderedSame
-                    || (entry.app.map { name.caseInsensitiveCompare($0) == .orderedSame } ?? false)
-            }
-            if allowed.count == before { allowed.append(entry.app ?? owner) }
-            respectedProcesses = allowed
-            return
+        var allowed = respectedProcesses
+        let before = allowed.count
+        allowed.removeAll { name in
+            name.caseInsensitiveCompare(owner) == .orderedSame
+                || (entry.app.map { name.caseInsensitiveCompare($0) == .orderedSame } ?? false)
         }
-        var list = overriddenProcesses
-        if let i = list.firstIndex(where: { $0.caseInsensitiveCompare(owner) == .orderedSame }) {
-            list.remove(at: i)
-        } else {
-            list.append(owner)
-        }
-        overriddenProcesses = list
+        if allowed.count == before { allowed.append(entry.app ?? owner) }
+        respectedProcesses = allowed
     }
 
+}
+
+/// The measurements every row in the menu shares, so all the text lines up and the padding around
+/// the menu is set in one place. A plain menu item can't be inset, so every row is a custom view.
+enum MenuLayout {
+    static let font = NSFont.menuFont(ofSize: 0)
+    static let rowHeight: CGFloat = 24
+    /// Space between the menu's edge and the highlight of the row under the mouse.
+    static let highlightInset: CGFloat = 8
+    static let highlightRadius: CGFloat = 6
+    /// Where the text of the plain rows starts, counted from the left edge of the rows.
+    static let textLeftPlain: CGFloat = 20
+    /// Space after the longest text.
+    static let textRight: CGFloat = 20
+    /// Where an icon's drawing starts: lined up with the text of the plain rows below the list.
+    static let iconLeft: CGFloat = textLeftPlain
+    /// The widest an icon's drawing can be.
+    static let iconWidth: CGFloat = 18
+    /// Where the text of a list row starts: after its icon and a 4 point gap.
+    static let holderTextLeft: CGFloat = iconLeft + iconWidth + 4
+    /// Empty space above the first row and below the last one, on top of what the menu adds itself.
+    static let edgePadding: CGFloat = 4
+}
+
+/// Empty space at the top or the bottom of the menu.
+final class MenuSpacerView: NSView {
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 1, height: MenuLayout.edgePadding))
+        autoresizingMask = [.width]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+}
+
+/// A row of plain text in the menu ("Preferences", "Preferences", "Quit"), drawn the way the list
+/// rows are so that its text lines up with theirs. Clicking it closes the menu and then runs onClick.
+final class MenuTextRow: NSView {
+    var title: String {
+        didSet {
+            needsDisplay = true
+            setAccessibilityLabel(title)
+        }
+    }
+    var onClick: (() -> Void)?
+
+    private let widestTitle: String   // the row is as wide as this, even when the title is shorter
+    private let clickable: Bool
+    private var textLeft = MenuLayout.textLeftPlain
+    private var hovered = false
+
+    /// `widestTitle` is the longest text this row can show, so the menu doesn't change width when the title changes.
+    init(title: String, widestTitle: String? = nil, clickable: Bool = true) {
+        self.title = title
+        self.widestTitle = widestTitle ?? title
+        self.clickable = clickable
+        super.init(frame: NSRect(x: 0, y: 0, width: 1, height: MenuLayout.rowHeight))
+        autoresizingMask = [.width]
+        setAccessibilityRole(.menuItem)
+        setAccessibilityLabel(title)
+        setTextLeft(MenuLayout.textLeftPlain)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    /// Moves where the text starts and makes the row exactly wide enough for it. The menu is as wide as its widest row.
+    func setTextLeft(_ left: CGFloat) {
+        textLeft = left
+        let textWidth = (widestTitle as NSString).size(withAttributes: [.font: MenuLayout.font]).width
+        frame.size.width = ceil(textWidth) + left + MenuLayout.textRight
+        needsDisplay = true
+    }
+
+    func clearHover() {
+        hovered = false
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let lit = clickable && hovered
+        if lit {
+            NSColor.selectedContentBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: MenuLayout.highlightInset, dy: 0),
+                         xRadius: MenuLayout.highlightRadius, yRadius: MenuLayout.highlightRadius).fill()
+        }
+        let color: NSColor = lit ? .selectedMenuItemTextColor : (clickable ? .labelColor : .secondaryLabelColor)
+        let attributes: [NSAttributedString.Key: Any] = [.font: MenuLayout.font, .foregroundColor: color]
+        let text = title as NSString
+        let height = text.size(withAttributes: attributes).height
+        text.draw(in: NSRect(x: textLeft, y: (bounds.height - height) / 2,
+                             width: max(0, bounds.width - textLeft - MenuLayout.textRight), height: height),
+                  withAttributes: attributes)
+    }
+
+    // The highlight is drawn by hand, because menus don't draw it for custom views.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: .zero,
+                                       options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { clearHover() }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {}   // handled on mouseUp, like a real menu item
+
+    override func mouseUp(with event: NSEvent) { activate() }
+
+    override func accessibilityPerformPress() -> Bool {
+        activate()
+        return clickable
+    }
+
+    private func activate() {
+        guard clickable, let onClick else { return }
+        // Close the menu first, then do the action on the next turn of the run loop. Doing it while the
+        // menu is still closing can leave the Preferences window opening behind other windows.
+        enclosingMenuItem?.menu?.cancelTracking()
+        DispatchQueue.main.async { onClick() }
+    }
 }
 
 /// One row in the list. It's a custom view because a plain menu item closes the menu as soon
 /// as it's clicked, while a view can handle the click itself.
 final class HolderRowView: NSView {
-    private static let font = NSFont.menuFont(ofSize: 0)
-    private static let rowHeight: CGFloat = 22
-    private static let textInset: CGFloat = 30   // where the text starts; nudge to line up with the items above
+    private static let font = MenuLayout.font
+    private static let textLeft = MenuLayout.holderTextLeft   // after the icon
     private static let dimmedAlpha: CGFloat = 0.38   // how visible a greyed-out row is (lower = fainter)
-    private static let iconLeft: CGFloat = 8         // where the icon's drawing starts
-    private static let iconMaxWidth: CGFloat = 18    // the widest the icon's drawing can be
+    private static let iconLeft = MenuLayout.iconLeft   // where the icon's drawing starts
+    private static let iconMaxWidth = MenuLayout.iconWidth   // the widest the icon's drawing can be
     private static let traceDuration: TimeInterval = 0.5   // how long the icon takes to draw in, in seconds
 
     typealias Content = (title: String, reason: String, hint: String,
@@ -479,8 +589,8 @@ final class HolderRowView: NSView {
     init(widestTitle: String) {
         let textWidth = (widestTitle as NSString).size(withAttributes: [.font: Self.font]).width
         super.init(frame: NSRect(x: 0, y: 0,
-                                 width: ceil(textWidth) + Self.textInset + 16,
-                                 height: Self.rowHeight))
+                                 width: ceil(textWidth) + Self.textLeft + MenuLayout.textRight,
+                                 height: MenuLayout.rowHeight))
         autoresizingMask = [.width]
     }
 
@@ -509,16 +619,16 @@ final class HolderRowView: NSView {
         let lit = onClick != nil && hovered
         if lit {
             NSColor.selectedContentBackgroundColor.setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 0), xRadius: 4, yRadius: 4).fill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: MenuLayout.highlightInset, dy: 0),
+                         xRadius: MenuLayout.highlightRadius, yRadius: MenuLayout.highlightRadius).fill()
         }
-        let color: NSColor = lit ? .selectedMenuItemTextColor
-            : (dimmed ? NSColor.labelColor.withAlphaComponent(Self.dimmedAlpha) : .labelColor)
+        let color: NSColor = lit ? .selectedMenuItemTextColor : .labelColor
         let attributes: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: color]
         let text = title as NSString
         let height = text.size(withAttributes: attributes).height
         let textY = (bounds.height - height) / 2
-        text.draw(in: NSRect(x: Self.textInset, y: textY,
-                             width: bounds.width - Self.textInset - 12, height: height),
+        text.draw(in: NSRect(x: Self.textLeft, y: textY,
+                             width: max(0, bounds.width - Self.textLeft - MenuLayout.textRight), height: height),
                   withAttributes: attributes)
 
         // The icon is already green or red, and keeps its color when the row is highlighted. It's
@@ -754,14 +864,9 @@ final class MenuTooltip {
     private let maxTextWidth: CGFloat = 260   // the widest the tooltip text gets; longer text wraps
     private let reasonGap: CGFloat = 4   // extra space between the reason line and the hint below it
     private let minLastLineFill: CGFloat = 0.3   // a last line shorter than this much of the width counts as a stub
-    // The hint is the reason's color, but fainter (1 = the same). It's a dynamic color, worked out each
-    // time the text is drawn, so it follows light and dark mode. Calling withAlphaComponent on labelColor
-    // when the tooltip is made would instead fix it to whichever mode was in effect at that moment,
-    // which came out dark on the dark tooltip.
-    private static let hintOpacity: CGFloat = 0.72
-    private static let hintColor = NSColor(name: nil) { _ in
-        NSColor.labelColor.withAlphaComponent(MenuTooltip.hintOpacity)
-    }
+    // The hint uses the secondary text color, the same as all the other quiet text in the app. It's a
+    // system color, so it follows light and dark mode by itself each time the text is drawn.
+    private static let hintColor = NSColor.secondaryLabelColor
     private let padding = NSSize(width: 8, height: 5)
 
     private init() {
@@ -1024,9 +1129,95 @@ final class RoundedListBox: NSView {
     }
 }
 
-/// The Preferences window, with a General and an About tab. General has the Launch at login and "deassert
-/// everything by default" switches and the list of apps that are still allowed to keep the display on,
-/// styled like System Settings (rounded boxes, a switch on the right of each option).
+/// An on/off switch that looks like the system one but is green when it's on. The system switch always
+/// uses the accent color chosen in System Settings, and an app can't change that.
+final class GreenSwitch: NSView {
+    private static let trackSize = NSSize(width: 38, height: 22)
+    private static let knobInset: CGFloat = 2   // space between the track and the knob
+
+    /// Called after the user clicks the switch, with the new value. Not called by setOn.
+    var onChange: ((Bool) -> Void)?
+
+    private(set) var isOn = false
+    private let track = CALayer()
+    private let knob = CALayer()
+
+    init() {
+        super.init(frame: NSRect(origin: .zero, size: Self.trackSize))
+        wantsLayer = true
+        track.frame = NSRect(origin: .zero, size: Self.trackSize)
+        track.cornerRadius = Self.trackSize.height / 2
+        let diameter = Self.trackSize.height - 2 * Self.knobInset
+        knob.bounds = NSRect(x: 0, y: 0, width: diameter, height: diameter)
+        knob.cornerRadius = diameter / 2
+        knob.backgroundColor = NSColor.white.cgColor
+        knob.shadowColor = NSColor.black.cgColor
+        knob.shadowOpacity = 0.3
+        knob.shadowRadius = 1.5
+        knob.shadowOffset = CGSize(width: 0, height: -1)
+        layer?.addSublayer(track)
+        layer?.addSublayer(knob)
+        setAccessibilityRole(.checkBox)
+        update(animated: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var intrinsicContentSize: NSSize { Self.trackSize }
+
+    /// Sets the switch without calling onChange (for showing what a setting is now).
+    func setOn(_ on: Bool, animated: Bool = false) {
+        isOn = on
+        update(animated: animated)
+    }
+
+    private func update(animated: Bool) {
+        CATransaction.begin()
+        if animated {
+            CATransaction.setAnimationDuration(0.18)
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        let diameter = Self.trackSize.height - 2 * Self.knobInset
+        let knobX = isOn ? Self.trackSize.width - Self.knobInset - diameter : Self.knobInset
+        knob.position = CGPoint(x: knobX + diameter / 2, y: Self.trackSize.height / 2)
+        // Layers take fixed colors, so the dynamic ones are resolved for the current light or dark appearance.
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            track.backgroundColor = (isOn ? Theme.green : NSColor.labelColor.withAlphaComponent(0.16)).cgColor
+        }
+        CATransaction.commit()
+        setAccessibilityValue(isOn ? 1 : 0)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        update(animated: false)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {}   // so the click reaches mouseUp
+
+    override func mouseUp(with event: NSEvent) {
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        toggle()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        toggle()
+        return true
+    }
+
+    /// Flips the switch, like a click on it.
+    func toggle() {
+        setOn(!isOn, animated: true)
+        onChange?(isOn)
+    }
+}
+
+/// The Preferences window, with a General and an About tab. General has the Launch at login switch and the
+/// list of apps that are allowed to keep the display on, styled like System Settings (rounded boxes, a
+/// switch on the right of each option).
 /// The window grows as apps are added, up to a limit, and then the list scrolls.
 final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private static let rowHeight: CGFloat = 36
@@ -1038,7 +1229,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private static let maxRows = 15      // and grows to this many rows (less on a small screen), then scrolls
     private static let margin: CGFloat = 20
     private static let listWidth: CGFloat = 400
-    private static let topSpace: CGFloat = 264   // from the top of the window down to the top of the list (General tab)
+    private static let topSpace: CGFloat = 187   // from the top of the window down to the top of the list (General tab)
     private static let aboutHeight: CGFloat = 328   // how tall the window is on the About tab
     /// The line under the name on the About tab.
     private static let tagline = "Have your Mac sleep when you expect it to."
@@ -1048,8 +1239,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let aboutIcon = NSImageView()
     private var generalViews: [NSView] = []   // what the General tab shows
     private var aboutViews: [NSView] = []     // what the About tab shows
-    private let launchSwitch = NSSwitch()
-    private let overrideAllSwitch = NSSwitch()
+    private let launchSwitch = GreenSwitch()
     private let table = NSTableView()
     private let scroll = NSScrollView()
     private let listBox = RoundedListBox(frame: .zero)
@@ -1058,16 +1248,11 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let emptyNote = NSTextField(labelWithString: "No apps added yet")
     private var pinned: [(view: NSView, fromTop: CGFloat)] = []   // views that stay put relative to the top edge
 
-    private let getOverrideAll: () -> Bool
-    private let setOverrideAll: (Bool) -> Void
     private let getAllowed: () -> [String]
     private let setAllowed: ([String]) -> Void
     private var allowed: [String] = []
 
-    init(getOverrideAll: @escaping () -> Bool, setOverrideAll: @escaping (Bool) -> Void,
-         getAllowed: @escaping () -> [String], setAllowed: @escaping ([String]) -> Void) {
-        self.getOverrideAll = getOverrideAll
-        self.setOverrideAll = setOverrideAll
+    init(getAllowed: @escaping () -> [String], setAllowed: @escaping ([String]) -> Void) {
         self.getAllowed = getAllowed
         self.setAllowed = setAllowed
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 488),
@@ -1078,7 +1263,6 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     /// Brings the window forward with the current settings.
     func show() {
-        overrideAllSwitch.state = getOverrideAll() ? .on : .off
         refreshLaunchState()
         allowed = getAllowed().sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         reloadList()
@@ -1097,43 +1281,44 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private func build() {
         window.title = "Deassert Preferences"
         window.isReleasedWhenClosed = false
+        // The title is drawn here instead of by the system, so it's centered and in the main text color
+        // (the system's is greyer). The window still has its title, for Mission Control and VoiceOver.
+        window.titleVisibility = .hidden
+        if let titleBar = window.standardWindowButton(.closeButton)?.superview {
+            let title = NSTextField(labelWithString: window.title)
+            title.font = .systemFont(ofSize: 13, weight: .semibold)
+            title.textColor = .labelColor
+            title.alignment = .center
+            title.translatesAutoresizingMaskIntoConstraints = false
+            titleBar.addSubview(title)
+            NSLayoutConstraint.activate([
+                title.centerXAnchor.constraint(equalTo: titleBar.centerXAnchor),
+                title.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor)])
+        }
         guard let content = window.contentView else { return }
         let width = Self.listWidth
 
         // The options: a rounded box with a switch on the right of each row, like System Settings.
-        launchSwitch.target = self
-        launchSwitch.action = #selector(launchAtLoginChanged)
-        overrideAllSwitch.target = self
-        overrideAllSwitch.action = #selector(overrideAllChanged)
+        launchSwitch.onChange = { [weak self] _ in self?.launchAtLoginChanged() }
 
-        let optionsCard = RoundedListBox(frame: NSRect(x: Self.margin, y: 0, width: width, height: 81))
-        func addOption(_ title: String, _ toggle: NSSwitch, y: CGFloat) {   // each row is 40 tall
+        let optionsCard = RoundedListBox(frame: NSRect(x: Self.margin, y: 0, width: width, height: 40))
+        func addOption(_ title: String, _ toggle: GreenSwitch, y: CGFloat) {   // each row is 40 tall
             let label = NSTextField(labelWithString: title)
             label.font = .systemFont(ofSize: 13)
             label.frame = NSRect(x: 14, y: y + 11.5, width: width - 14 - 70, height: 17)
-            toggle.sizeToFit()
+            toggle.setAccessibilityLabel(title)
             toggle.frame.origin = NSPoint(x: width - 14 - toggle.frame.width, y: y + (40 - toggle.frame.height) / 2)
             optionsCard.addSubview(label)
             optionsCard.addSubview(toggle)
         }
-        addOption("Launch at login", launchSwitch, y: 41)
-        addOption("Deassert everything by default", overrideAllSwitch, y: 0)
-        let optionsDivider = NSBox(frame: NSRect(x: 14, y: 40, width: width - 14, height: 1))
-        optionsDivider.boxType = .separator
-        optionsCard.addSubview(optionsDivider)
-
-        let explanation = NSTextField(wrappingLabelWithString:
-            "The display goes to sleep even while something is asking to keep it on, such as a video or a call.")
-        explanation.font = .systemFont(ofSize: 11)
-        explanation.textColor = .secondaryLabelColor
-        explanation.frame = NSRect(x: Self.margin, y: 0, width: width, height: 32)
+        addOption("Launch at login", launchSwitch, y: 0)
 
         let listTitle = NSTextField(labelWithString: "Allowed to keep the display on")
         listTitle.font = .boldSystemFont(ofSize: 13)
         listTitle.frame = NSRect(x: Self.margin, y: 0, width: width, height: 17)
 
         let listNote = NSTextField(wrappingLabelWithString:
-            "These apps can still keep the display on. You can also click an item in the menu to add it.")
+            "The display sleeps even when something asks to keep it on, except for these apps. You can also click an item in the menu to add it.")
         listNote.font = .systemFont(ofSize: 11)
         listNote.textColor = .secondaryLabelColor
         listNote.frame = NSRect(x: Self.margin, y: 0, width: width, height: 30)
@@ -1141,7 +1326,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         // The tabs, in a glass capsule. Then the About tab: the app's icon, its name, version, a line about
         // it and the copyright.
         tabBar.titles = ["General", "About"]
-        tabBar.onSelect = { [weak self] _ in self?.showSelectedTab() }
+        tabBar.onSelect = { [weak self] index in self?.switchTab(to: index) }
         let tabsHolder = makeTabHolder(for: tabBar)
 
         aboutIcon.image = NSImage(named: "AppIcon") ?? NSApp.applicationIconImage
@@ -1163,13 +1348,13 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let versionLabel = centered(Self.versionText(), size: 11, color: .secondaryLabelColor, height: 16)
         let taglineLabel = centered(Self.tagline, size: 13, height: 34)
         let copyrightLabel = centered((info?["NSHumanReadableCopyright"] as? String) ?? "",
-                                      size: 11, color: .tertiaryLabelColor, height: 14)
+                                      size: 11, color: .secondaryLabelColor, height: 14)
 
         // How far each one sits below the top edge of the window (the y of its bottom edge is height - this).
         pinned = [(tabsHolder, 52),
-                  (optionsCard, 149), (explanation, 189), (listTitle, 224), (listNote, 256),
+                  (optionsCard, 108), (listTitle, 147), (listNote, 179),
                   (aboutIcon, 172), (nameLabel, 208), (versionLabel, 228), (taglineLabel, 274), (copyrightLabel, 298)]
-        generalViews = [optionsCard, explanation, listTitle, listNote, listBox]
+        generalViews = [optionsCard, listTitle, listNote, listBox]
         aboutViews = [aboutIcon, nameLabel, versionLabel, taglineLabel, copyrightLabel]
 
         // The list: a rounded box with the rows on top and a bar with + and - at the bottom.
@@ -1195,7 +1380,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         listBox.addSubview(scroll)
 
         emptyNote.font = .systemFont(ofSize: 13)
-        emptyNote.textColor = .tertiaryLabelColor
+        emptyNote.textColor = .secondaryLabelColor
         emptyNote.alignment = .center
         listBox.addSubview(emptyNote)
 
@@ -1217,28 +1402,149 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         showSelectedTab()
     }
 
-    /// Sizes the window and the list for the number of apps: the list shows all of them, but never
-    /// fewer than minRows or more than maxRows rows (or what fits on the screen). The window's top edge stays put.
-    private func layoutContent() {
+    /// How tall the window's content is on a tab. On General the list shows all the apps, but never
+    /// fewer than minRows or more than maxRows rows (or what fits on the screen).
+    private func contentHeight(general: Bool) -> CGFloat {
         let screen = (window.screen ?? NSScreen.main)?.visibleFrame
         let fits = Int(((screen?.height ?? 800) - Self.topSpace - Self.margin - Self.barHeight - 1 - 40) / Self.rowHeight)
         let cap = max(4, min(Self.maxRows, fits))
         let rows = min(max(allowed.count, Self.minRows), cap)
         let listHeight = CGFloat(rows) * Self.rowHeight + Self.barHeight + 1
-        let general = tabBar.selected == 0
-        let height = general ? Self.topSpace + listHeight + Self.margin : Self.aboutHeight
+        return general ? Self.topSpace + listHeight + Self.margin : Self.aboutHeight
+    }
 
+    /// The window's current content height.
+    private var currentContentHeight: CGFloat {
+        window.contentRect(forFrameRect: window.frame).height
+    }
+
+    /// Gives the window this content height. Its top edge stays at `top` (where it is now, if nil).
+    private func setContentHeight(_ height: CGFloat, top: CGFloat? = nil) {
+        let screen = (window.screen ?? NSScreen.main)?.visibleFrame
         let old = window.frame
         let size = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 440, height: height)).size
-        var frame = NSRect(x: old.minX, y: old.maxY - size.height, width: size.width, height: size.height)
+        var frame = NSRect(x: old.minX, y: (top ?? old.maxY) - size.height, width: size.width, height: size.height)
         if let screen, frame.minY < screen.minY { frame.origin.y = screen.minY }   // don't run off the bottom
         window.setFrame(frame, display: true)
+    }
 
+    /// Puts everything where it belongs in a window whose content is this tall: the views stay a fixed
+    /// distance below the top edge, and the list takes whatever room is left.
+    private func applyLayout(height: CGFloat) {
         for (view, fromTop) in pinned { view.frame.origin.y = height - fromTop }
+        let listHeight = max(Self.barHeight + 1, height - Self.topSpace - Self.margin)
         listBox.frame = NSRect(x: Self.margin, y: Self.margin, width: Self.listWidth, height: listHeight)
         let scrollHeight = listHeight - Self.barHeight - 1
         scroll.frame = NSRect(x: 0, y: Self.barHeight + 1, width: Self.listWidth, height: scrollHeight)
         emptyNote.frame = NSRect(x: 0, y: Self.barHeight + 1 + (scrollHeight - 17) / 2, width: Self.listWidth, height: 17)
+    }
+
+    /// Sizes the window and the list for the number of apps, right away.
+    private func layoutContent() {
+        finishTransition()
+        let height = contentHeight(general: tabBar.selected == 0)
+        setContentHeight(height)
+        applyLayout(height: height)
+    }
+
+    // MARK: Switching tabs
+
+    /// What is going on while the window changes from one tab to the other.
+    private struct Transition {
+        let start: Date
+        let fromHeight: CGFloat
+        let toHeight: CGFloat
+        let top: CGFloat                       // the y of the window's top edge, which stays put
+        let fromPosition: CGFloat              // where the tab's highlight starts and ends (0 is the first tab)
+        let toPosition: CGFloat
+        let direction: CGFloat                 // 1 when moving to the right-hand tab: the content moves left
+        let incoming: [NSView]
+        let outgoing: [NSView]
+        let baseX: [ObjectIdentifier: CGFloat]  // where each view sits when it isn't sliding
+    }
+    private var transition: Transition?
+    private var transitionTimer: Timer?
+    private static let transitionDuration: TimeInterval = 0.32
+    private static let slideDistance: CGFloat = 60   // how far the content slides while it fades
+
+    /// Moves to a tab: the highlight in the tab bar slides across, the window grows or shrinks, and the
+    /// old content slides out while the new content slides in.
+    private func switchTab(to index: Int) {
+        finishTransition()
+        let general = index == 0
+        let outgoing = general ? aboutViews : generalViews
+        let incoming = general ? generalViews : aboutViews
+        guard outgoing.contains(where: { !$0.isHidden }) else { return }   // already showing this tab
+
+        // The window is as tall as the tab it's leaving until the new one takes over.
+        let fromHeight = currentContentHeight
+        let toHeight = contentHeight(general: general)
+        var bases: [ObjectIdentifier: CGFloat] = [:]
+        for view in incoming + outgoing { bases[ObjectIdentifier(view)] = view.frame.origin.x }
+        bases[ObjectIdentifier(listBox)] = Self.margin
+
+        for view in incoming {
+            view.alphaValue = 0
+            view.isHidden = false
+        }
+        let moving = Transition(start: Date(), fromHeight: fromHeight, toHeight: toHeight,
+                                top: window.frame.maxY,
+                                fromPosition: general ? 1 : 0, toPosition: general ? 0 : 1,
+                                direction: general ? -1 : 1,
+                                incoming: incoming, outgoing: outgoing, baseX: bases)
+        transition = moving
+
+        // Respect the "Reduce motion" accessibility setting: change tabs at once.
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            finishTransition()
+            return
+        }
+        step()
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.step() }
+        RunLoop.main.add(timer, forMode: .common)
+        transitionTimer = timer
+    }
+
+    /// One frame of the transition.
+    private func step() {
+        guard let t = transition else { return }
+        let linear = min(1, Date().timeIntervalSince(t.start) / Self.transitionDuration)
+        if linear >= 1 { finishTransition(); return }
+        let e = CGFloat(1 - pow(1 - linear, 3))   // starts fast, ends slowly
+        show(t, progress: e)
+    }
+
+    /// Everything as it looks when the transition is `progress` (0 to 1) of the way through.
+    private func show(_ t: Transition, progress e: CGFloat) {
+        let height = t.fromHeight + (t.toHeight - t.fromHeight) * e
+        setContentHeight(height, top: t.top)
+        applyLayout(height: height)
+        tabBar.pillPosition = t.fromPosition + (t.toPosition - t.fromPosition) * e
+        for view in t.outgoing {
+            view.frame.origin.x = (t.baseX[ObjectIdentifier(view)] ?? view.frame.origin.x) - t.direction * Self.slideDistance * e
+            view.alphaValue = 1 - e
+        }
+        for view in t.incoming {
+            view.frame.origin.x = (t.baseX[ObjectIdentifier(view)] ?? view.frame.origin.x) + t.direction * Self.slideDistance * (1 - e)
+            view.alphaValue = e
+        }
+    }
+
+    /// Ends a transition that is running, with everything where it ends up.
+    private func finishTransition() {
+        transitionTimer?.invalidate()
+        transitionTimer = nil
+        guard let t = transition else { return }
+        transition = nil
+        show(t, progress: 1)
+        for view in t.outgoing {
+            view.isHidden = true
+            view.alphaValue = 1
+            // Back to where it normally sits, otherwise it would start from the slid-out spot next time.
+            if let x = t.baseX[ObjectIdentifier(view)] { view.frame.origin.x = x }
+        }
+        for view in t.incoming { view.alphaValue = 1 }
+        tabBar.pillPosition = nil
     }
 
     /// A flat + or - button for the bar under the list.
@@ -1258,10 +1564,6 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         table.reloadData()
         emptyNote.isHidden = !allowed.isEmpty
         removeButton.isEnabled = !table.selectedRowIndexes.isEmpty
-    }
-
-    @objc private func overrideAllChanged() {
-        setOverrideAll(overrideAllSwitch.state == .on)
     }
 
     /// The capsule behind the tabs: Liquid Glass where the system has it, a blurred capsule before that.
@@ -1284,7 +1586,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         return blur
     }
 
-    /// Shows the General or the About tab and sizes the window for it.
+    /// Shows the General or the About tab and sizes the window for it, without any animation.
     private func showSelectedTab() {
         let general = tabBar.selected == 0
         for view in generalViews { view.isHidden = !general }
@@ -1303,10 +1605,10 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     /// Shows whether Deassert opens at login. It stays off while it waits for approval in System Settings.
     private func refreshLaunchState() {
-        launchSwitch.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        launchSwitch.setOn(SMAppService.mainApp.status == .enabled)
     }
 
-    @objc private func launchAtLoginChanged() {
+    private func launchAtLoginChanged() {
         let service = SMAppService.mainApp
         do {
             // Goes by what it is now, not by what the click did to the switch: clicking again while it waits for approval asks again.
@@ -1435,31 +1737,95 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 /// The two tabs at the top of the Preferences window: the names side by side, with a lighter pill behind
 /// the selected one. It sits inside a glass capsule.
 final class TabBarView: NSView {
-    var titles: [String] = [] { didSet { needsDisplay = true } }
-    var selected = 0 { didSet { needsDisplay = true } }
+    var titles: [String] = [] { didSet { rebuildLabels() } }
+    var selected = 0 { didSet { updatePill() } }
     var onSelect: ((Int) -> Void)?
+
+    /// Where the highlight is while it's sliding, as a position between the tabs (0 is the first tab,
+    /// 1 the second, 0.5 halfway). Nil when it's resting on the selected tab.
+    var pillPosition: CGFloat? { didSet { updatePill() } }
 
     private static let inset: CGFloat = 3   // space between the capsule's edge and the pill
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard !titles.isEmpty else { return }
-        let inset = Self.inset
-        let segment = (bounds.width - 2 * inset) / CGFloat(titles.count)
+    private var labels: [NSTextField] = []
+    /// The pill as a piece of Liquid Glass (macOS 26 and later). Before that the pill is drawn in draw(_:).
+    private var glassPill: NSView?
 
-        let pill = NSRect(x: inset + CGFloat(selected) * segment, y: inset,
-                          width: segment, height: bounds.height - 2 * inset)
-        NSColor.labelColor.withAlphaComponent(0.12).setFill()
-        NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
-
-        for (i, title) in titles.enumerated() {
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 13, weight: i == selected ? .semibold : .regular),
-                .foregroundColor: i == selected ? NSColor.labelColor : NSColor.secondaryLabelColor]
-            let size = (title as NSString).size(withAttributes: attributes)
-            (title as NSString).draw(at: NSPoint(x: inset + CGFloat(i) * segment + (segment - size.width) / 2,
-                                                 y: (bounds.height - size.height) / 2),
-                                     withAttributes: attributes)
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: .zero)
+            glass.tintColor = NSColor.labelColor.withAlphaComponent(0.1)   // a faint grey, so it shows up on the capsule
+            addSubview(glass)   // added before the labels, so they sit on top of it
+            glassPill = glass
         }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    /// Every title has the same weight and the main text color, so nothing changes while the pill slides.
+    private func rebuildLabels() {
+        for label in labels { label.removeFromSuperview() }
+        labels = titles.map { title in
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 13, weight: .medium)
+            label.textColor = .labelColor
+            label.alignment = .center
+            addSubview(label)
+            return label
+        }
+        needsLayout = true
+        updatePill()
+    }
+
+    private var segmentWidth: CGFloat {
+        titles.isEmpty ? 0 : (bounds.width - 2 * Self.inset) / CGFloat(titles.count)
+    }
+
+    /// Where the pill is right now.
+    private var pillRect: NSRect {
+        let position = pillPosition ?? CGFloat(selected)
+        return NSRect(x: Self.inset + position * segmentWidth, y: Self.inset,
+                      width: segmentWidth, height: bounds.height - 2 * Self.inset)
+    }
+
+    private func updatePill() {
+        let rect = pillRect
+        if #available(macOS 26.0, *), let glass = glassPill as? NSGlassEffectView {
+            glass.frame = rect
+            glass.cornerRadius = rect.height / 2
+        }
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        for (i, label) in labels.enumerated() {
+            let height = label.intrinsicContentSize.height
+            label.frame = NSRect(x: Self.inset + CGFloat(i) * segmentWidth, y: (bounds.height - height) / 2,
+                                 width: segmentWidth, height: height)
+        }
+        updatePill()
+    }
+
+    /// Before Liquid Glass: a grey capsule with a soft shadow, so it looks slightly raised.
+    override func draw(_ dirtyRect: NSRect) {
+        guard glassPill == nil, !titles.isEmpty else { return }
+        let rect = pillRect
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.2)
+        shadow.shadowBlurRadius = 3
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.set()
+        NSColor.labelColor.withAlphaComponent(0.12).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    // The whole bar takes the clicks, not the labels or the glass on top of it.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        bounds.contains(convert(point, from: superview)) ? self : nil
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
