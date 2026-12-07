@@ -7,6 +7,47 @@ import UniformTypeIdentifiers
 enum Theme {
     /// The green of the "overridden" icons in the menu and of the switches in Preferences.
     static let green = NSColor.systemGreen
+
+    /// Composites a translucent color over an opaque base color in sRGB.
+    private static func composite(_ top: NSColor, over bottom: NSColor) -> NSColor {
+        let base = bottom.usingColorSpace(.sRGB) ?? bottom
+        let fill = top.usingColorSpace(.sRGB) ?? top
+        let alpha = fill.alphaComponent
+        guard alpha < 1 else { return fill }
+        return NSColor(srgbRed: base.redComponent * (1 - alpha) + fill.redComponent * alpha,
+                       green: base.greenComponent * (1 - alpha) + fill.greenComponent * alpha,
+                       blue: base.blueComponent * (1 - alpha) + fill.blueComponent * alpha,
+                       alpha: 1)
+    }
+
+    /// The tab capsule background: `systemFill` over `controlBackgroundColor` (#343434)
+    /// in Dark Mode, and `quaternarySystemFill` over `underPageBackgroundColor` (#efefef) in Light Mode.
+    static let tabBackground = NSColor(name: nil) { appearance in
+        var resolved: NSColor = .controlBackgroundColor
+        appearance.performAsCurrentDrawingAppearance {
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                resolved = composite(.systemFill, over: .controlBackgroundColor)
+            } else {
+                resolved = composite(.quaternarySystemFill, over: .underPageBackgroundColor)
+            }
+        }
+        return resolved
+    }
+
+    /// The Launch at login card background: matches the list's alternating darker row color
+    /// (`alternatingContentBackgroundColors[1]`) in both Light and Dark Mode.
+    static let cardBackground = NSColor(name: nil) { appearance in
+        var resolved: NSColor = .controlBackgroundColor
+        appearance.performAsCurrentDrawingAppearance {
+            let colors = NSColor.alternatingContentBackgroundColors
+            if colors.count > 1 { resolved = colors[1] }
+        }
+        return resolved
+    }
+
+    /// The active tab pill color: `controlBackgroundColor` in both Dark Mode (the darker surface)
+    /// and Light Mode (the brighter white surface).
+    static let tabPill: NSColor = .controlBackgroundColor
 }
 
 @main
@@ -1111,8 +1152,10 @@ struct RowIcon {
 /// A rounded box with a thin outline, like the lists in System Settings (Login Items, for example).
 final class RoundedListBox: NSView {
     override var wantsUpdateLayer: Bool { true }
+    private let fillColor: NSColor
 
-    override init(frame: NSRect) {
+    init(frame: NSRect, backgroundColor: NSColor = .controlBackgroundColor) {
+        self.fillColor = backgroundColor
         super.init(frame: frame)
         wantsLayer = true
         layer?.cornerRadius = 10
@@ -1124,8 +1167,10 @@ final class RoundedListBox: NSView {
 
     // Colors are set here so they follow light and dark mode.
     override func updateLayer() {
-        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = fillColor.cgColor
+            layer?.borderColor = NSColor.separatorColor.cgColor
+        }
     }
 }
 
@@ -1301,7 +1346,8 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         // The options: a rounded box with a switch on the right of each row, like System Settings.
         launchSwitch.onChange = { [weak self] _ in self?.launchAtLoginChanged() }
 
-        let optionsCard = RoundedListBox(frame: NSRect(x: Self.margin, y: 0, width: width, height: 40))
+        let optionsCard = RoundedListBox(frame: NSRect(x: Self.margin, y: 0, width: width, height: 40),
+                                         backgroundColor: Theme.cardBackground)
         func addOption(_ title: String, _ toggle: GreenSwitch, y: CGFloat) {   // each row is 40 tall
             let label = NSTextField(labelWithString: title)
             label.font = .systemFont(ofSize: 13)
@@ -1323,8 +1369,8 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         listNote.textColor = .secondaryLabelColor
         listNote.frame = NSRect(x: Self.margin, y: 0, width: width, height: 30)
 
-        // The tabs, in a glass capsule. Then the About tab: the app's icon, its name, version, a line about
-        // it and the copyright.
+        // The tabs, in a capsule with a Liquid Glass active pill. Then the About tab: the app's icon, its
+        // name, version, a line about it and the copyright.
         tabBar.titles = ["General", "About"]
         tabBar.onSelect = { [weak self] index in self?.switchTab(to: index) }
         let tabsHolder = makeTabHolder(for: tabBar)
@@ -1354,6 +1400,12 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         pinned = [(tabsHolder, 52),
                   (optionsCard, 108), (listTitle, 147), (listNote, 179),
                   (aboutIcon, 172), (nameLabel, 208), (versionLabel, 228), (taglineLabel, 274), (copyrightLabel, 298)]
+        // While the window changes height, these move with it by themselves (the pinned views stay a fixed
+        // distance from the top edge, the list keeps its bottom and top). If the window moved first and the
+        // views were put right afterwards, each frame would show them a little off, which looked like jiggling.
+        for (view, _) in pinned { view.autoresizingMask = [.minYMargin] }
+        listBox.autoresizingMask = [.height]
+        scroll.autoresizingMask = [.width, .height]
         generalViews = [optionsCard, listTitle, listNote, listBox]
         aboutViews = [aboutIcon, nameLabel, versionLabel, taglineLabel, copyrightLabel]
 
@@ -1488,7 +1540,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             view.isHidden = false
         }
         let moving = Transition(start: Date(), fromHeight: fromHeight, toHeight: toHeight,
-                                top: window.frame.maxY,
+                                top: window.frame.maxY.rounded(),
                                 fromPosition: general ? 1 : 0, toPosition: general ? 0 : 1,
                                 direction: general ? -1 : 1,
                                 incoming: incoming, outgoing: outgoing, baseX: bases)
@@ -1516,7 +1568,8 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     /// Everything as it looks when the transition is `progress` (0 to 1) of the way through.
     private func show(_ t: Transition, progress e: CGFloat) {
-        let height = t.fromHeight + (t.toHeight - t.fromHeight) * e
+        // Whole points only, so nothing lands between two pixels while it moves.
+        let height = (t.fromHeight + (t.toHeight - t.fromHeight) * e).rounded()
         setContentHeight(height, top: t.top)
         applyLayout(height: height)
         tabBar.pillPosition = t.fromPosition + (t.toPosition - t.fromPosition) * e
@@ -1566,24 +1619,10 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         removeButton.isEnabled = !table.selectedRowIndexes.isEmpty
     }
 
-    /// The capsule behind the tabs: Liquid Glass where the system has it, a blurred capsule before that.
+    /// The capsule behind the tabs, styled with `Theme.tabBackground`.
     private func makeTabHolder(for bar: NSView) -> NSView {
         let frame = NSRect(x: (440 - 200) / 2, y: 0, width: 200, height: 32)
-        bar.frame = NSRect(origin: .zero, size: frame.size)
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: frame)
-            glass.cornerRadius = frame.height / 2
-            glass.contentView = bar
-            return glass
-        }
-        let blur = NSVisualEffectView(frame: frame)
-        blur.material = .popover
-        blur.state = .active
-        blur.wantsLayer = true
-        blur.layer?.cornerRadius = frame.height / 2
-        blur.layer?.masksToBounds = true
-        blur.addSubview(bar)
-        return blur
+        return TabCapsuleView(frame: frame, content: bar)
     }
 
     /// Shows the General or the About tab and sizes the window for it, without any animation.
@@ -1734,8 +1773,34 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
 
 
-/// The two tabs at the top of the Preferences window: the names side by side, with a lighter pill behind
-/// the selected one. It sits inside a glass capsule.
+/// A capsule container behind the Preferences tabs, using `Theme.tabBackground`
+/// and the same separator border as `RoundedListBox`.
+private final class TabCapsuleView: NSView {
+    override var wantsUpdateLayer: Bool { true }
+
+    init(frame: NSRect, content: NSView) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = frame.height / 2
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
+        content.frame = bounds
+        addSubview(content)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    // Colors are resolved for the current light or dark appearance.
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = Theme.tabBackground.cgColor
+            layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+    }
+}
+
+/// The two tabs at the top of the Preferences window: the names side by side, with a Liquid Glass pill
+/// behind the selected one tinted with `Theme.tabPill`.
 final class TabBarView: NSView {
     var titles: [String] = [] { didSet { rebuildLabels() } }
     var selected = 0 { didSet { updatePill() } }
@@ -1748,20 +1813,53 @@ final class TabBarView: NSView {
     private static let inset: CGFloat = 3   // space between the capsule's edge and the pill
 
     private var labels: [NSTextField] = []
-    /// The pill as a piece of Liquid Glass (macOS 26 and later). Before that the pill is drawn in draw(_:).
+    /// The pill as a piece of Liquid Glass (macOS 26 and later). Before that (or when inactive) the pill is drawn in draw(_:).
     private var glassPill: NSView?
+    /// In Dark Mode, softens `glassPill`'s bright interior down to `Theme.tabPill` while preserving the Liquid Glass rim.
+    private var darkGlassTint: NSView?
+    private let darkGlassFill = CALayer()
+    private var keyObservers: [NSObjectProtocol] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: .zero)
-            glass.tintColor = NSColor.labelColor.withAlphaComponent(0.1)   // a faint grey, so it shows up on the capsule
+            glass.style = .clear
             addSubview(glass)   // added before the labels, so they sit on top of it
             glassPill = glass
+
+            let tint = NSView(frame: .zero)
+            tint.wantsLayer = true
+            tint.layer?.masksToBounds = true
+            tint.layer?.addSublayer(darkGlassFill)
+            addSubview(tint)
+            darkGlassTint = tint
         }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    deinit {
+        for token in keyObservers { NotificationCenter.default.removeObserver(token) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        for token in keyObservers { NotificationCenter.default.removeObserver(token) }
+        keyObservers.removeAll()
+        if let window {
+            let nc = NotificationCenter.default
+            keyObservers = [
+                nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                    self?.updatePill()
+                },
+                nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                    self?.updatePill()
+                },
+            ]
+        }
+        updatePill()
+    }
 
     /// Every title has the same weight and the main text color, so nothing changes while the pill slides.
     private func rebuildLabels() {
@@ -1789,11 +1887,47 @@ final class TabBarView: NSView {
                       width: segmentWidth, height: bounds.height - 2 * Self.inset)
     }
 
+    private var isDarkMode: Bool {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    private var showsGlass: Bool {
+        !titles.isEmpty && (window?.isKeyWindow ?? false)
+    }
+
     private func updatePill() {
         let rect = pillRect
+        let activeGlass = showsGlass
         if #available(macOS 26.0, *), let glass = glassPill as? NSGlassEffectView {
+            // Hide NSGlassEffectView when the window is inactive so it does not enter its subdued
+            // state and blend into Theme.tabBackground in Light Mode; draw(_:) keeps the pill crisp.
+            glass.isHidden = !activeGlass
             glass.frame = rect
             glass.cornerRadius = rect.height / 2
+        }
+        if let tint = darkGlassTint {
+            let showDarkTint = activeGlass && isDarkMode
+            tint.isHidden = !showDarkTint
+            tint.frame = rect
+            tint.layer?.cornerRadius = rect.height / 2
+            if showDarkTint {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let fillBounds = NSRect(origin: .zero, size: rect.size).insetBy(dx: 1.5, dy: 1.5)
+                let fillRadius = max(0, fillBounds.height / 2)
+                darkGlassFill.frame = fillBounds
+                darkGlassFill.cornerRadius = fillRadius
+                darkGlassFill.shadowOffset = .zero
+                darkGlassFill.shadowRadius = 1.5
+                darkGlassFill.shadowOpacity = 0.9
+                darkGlassFill.shadowPath = CGPath(roundedRect: NSRect(origin: .zero, size: fillBounds.size),
+                                                  cornerWidth: fillRadius, cornerHeight: fillRadius, transform: nil)
+                effectiveAppearance.performAsCurrentDrawingAppearance {
+                    darkGlassFill.backgroundColor = Theme.tabPill.withAlphaComponent(0.85).cgColor
+                    darkGlassFill.shadowColor = Theme.tabPill.cgColor
+                }
+                CATransaction.commit()
+            }
         }
         needsDisplay = true
     }
@@ -1808,22 +1942,37 @@ final class TabBarView: NSView {
         updatePill()
     }
 
-    /// Before Liquid Glass: a grey capsule with a soft shadow, so it looks slightly raised.
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updatePill()
+    }
+
+    /// The active tab pill, drawn behind `glassPill` when the window is active and directly when
+    /// inactive (or pre-macOS 26) so the pill keeps its color in both Light and Dark Mode.
     override func draw(_ dirtyRect: NSRect) {
-        guard glassPill == nil, !titles.isEmpty else { return }
+        guard !titles.isEmpty else { return }
         let rect = pillRect
+        let path = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(0.2)
         shadow.shadowBlurRadius = 3
         shadow.shadowOffset = NSSize(width: 0, height: -1)
         shadow.set()
-        NSColor.labelColor.withAlphaComponent(0.12).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
+        Theme.tabPill.setFill()
+        path.fill()
         NSGraphicsContext.restoreGraphicsState()
+
+        if isDarkMode && (!showsGlass || glassPill == nil) {
+            let borderRect = rect.insetBy(dx: 0.5, dy: 0.5)
+            let border = NSBezierPath(roundedRect: borderRect, xRadius: borderRect.height / 2, yRadius: borderRect.height / 2)
+            border.lineWidth = 1
+            NSColor.separatorColor.setStroke()
+            border.stroke()
+        }
     }
 
-    // The whole bar takes the clicks, not the labels or the glass on top of it.
+    // The whole bar takes the clicks, not the labels on top of it.
     override func hitTest(_ point: NSPoint) -> NSView? {
         bounds.contains(convert(point, from: superview)) ? self : nil
     }
