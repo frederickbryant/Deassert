@@ -334,6 +334,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var menuBarIconOff: NSImage? = makeMenuBarIcon(
         from: loadArtwork(named: "deassert.off", fallback: "moon.zzz"),
         description: "Deassert (allowed app keeping display on)")
+    private lazy var menuBarIconAnimator: MenuBarIconAnimator? = {
+        guard NSImage(named: "deassert.on") != nil, NSImage(named: "deassert.off") != nil,
+              let on = menuBarIcon, let off = menuBarIconOff else { return nil }
+        return MenuBarIconAnimator(on: on, off: off)
+    }()
 
     /// Small icons in the left margin of each list row: "deassert.overridden" for something that is
     /// overridden and "deassert.notoverridden" for something that isn't. Until those exist in the asset
@@ -365,28 +370,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem?.button else { return }
         let isAllowedHolding = !respectedProcesses.isEmpty
             && hasAllowedDisplayHold(assertions ?? currentAssertions())
-        let icon = isAllowedHolding ? (menuBarIconOff ?? menuBarIcon) : menuBarIcon
-        if button.image !== icon {
-            button.image = icon
-        }
-        // Safety net: never leave the menu bar item invisible (and impossible to quit).
-        let fallbackTitle = icon == nil ? "D" : ""
-        if button.title != fallbackTitle {
-            button.title = fallbackTitle
+        if let animator = menuBarIconAnimator {
+            animator.setActive(!isAllowedHolding, in: button.window) { [weak button] image in
+                button?.image = image
+                if button?.title != "" { button?.title = "" }
+            }
+        } else {
+            let icon = isAllowedHolding ? (menuBarIconOff ?? menuBarIcon) : menuBarIcon
+            if button.image !== icon {
+                button.image = icon
+            }
+            // Safety net: never leave the menu bar item invisible (and impossible to quit).
+            let fallbackTitle = icon == nil ? "D" : ""
+            if button.title != fallbackTitle {
+                button.title = fallbackTitle
+            }
         }
     }
 
     // MARK: - Menu
 
-    /// One line of the list: a process that is keeping the display on right now.
+    /// One line of the list: an app (or standalone process) that is keeping the display on right now.
     private struct HolderEntry {
-        let name: String
-        let reason: String       // why it is holding the display on
-        var app: String? = nil   // the app it belongs to, when that is known
+        let name: String        // display name: the parent app when known, otherwise the process name
+        let reason: String      // why it is holding the display on (prefixed with helper name when different)
+        let owners: [String]    // underlying process names grouped into this row
+    }
+
+    /// Whether every process represented by this row is overridden (none of them or their app is allowed).
+    private func isOverridden(_ entry: HolderEntry) -> Bool {
+        !isAllowed(entry.name) && entry.owners.allSatisfy { isOverridden($0, app: entry.name) }
     }
 
     /// Fills in the list each time the menu opens, with only what is keeping the display on right now.
-    /// Two groups, in this order:
+    /// Helpers running inside an `.app` bundle are grouped under their parent app, with the helper name
+    /// shown in the tooltip. Two groups, in this order:
     ///   1. Deassert waits for it   (red icon)
     ///   2. overridden              (green icon)
     /// Clicking a row toggles the override and the menu stays open. The row's icon and text update
@@ -396,19 +414,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         holderRows.removeAll()
         rowViews.removeAll()
 
-        // One entry per process (keyed by lowercase name), with each reason it gave.
+        // One entry per app (or standalone process), keyed by lowercase name, with each reason it gave.
         var names: [String: String] = [:]
-        var apps: [String: String] = [:]
+        var owners: [String: [String]] = [:]
         var reasons: [String: [String]] = [:]
         for a in all where !hiddenFromList.contains(a.owner.lowercased()) {
-            let key = a.owner.lowercased()
-            names[key] = names[key] ?? a.owner
-            if let app = a.app { apps[key] = apps[key] ?? app }
-            let why = a.reason.isEmpty ? a.kind : a.reason
+            let displayName = a.app ?? a.owner
+            let key = displayName.lowercased()
+            names[key] = names[key] ?? displayName
+            if !(owners[key] ?? []).contains(where: { $0.caseInsensitiveCompare(a.owner) == .orderedSame }) {
+                owners[key, default: []].append(a.owner)
+            }
+            let baseReason = a.reason.isEmpty ? a.kind : a.reason
+            let why: String
+            if a.owner.caseInsensitiveCompare(displayName) == .orderedSame {
+                why = baseReason
+            } else if baseReason.caseInsensitiveCompare(a.owner) == .orderedSame {
+                why = a.owner
+            } else {
+                why = "\(a.owner) — \(baseReason)"
+            }
             if !(reasons[key] ?? []).contains(why) { reasons[key, default: []].append(why) }
         }
         let list = names.map { key, name in
-            HolderEntry(name: name, reason: reasons[key, default: []].joined(separator: "\n"), app: apps[key])
+            HolderEntry(name: name,
+                        reason: reasons[key, default: []].joined(separator: "\n"),
+                        owners: owners[key, default: [name]])
         }
         entries = sortedEntries(list)
 
@@ -434,7 +465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Sorts into the two groups, then by name within each group.
     private func sortedEntries(_ list: [HolderEntry]) -> [HolderEntry] {
-        func group(_ e: HolderEntry) -> Int { isOverridden(e.name, app: e.app) ? 1 : 0 }
+        func group(_ e: HolderEntry) -> Int { isOverridden(e) ? 1 : 0 }
         return list.sorted {
             let a = group($0), b = group($1)
             return a != b ? a < b : $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
@@ -444,20 +475,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// What a row shows right now. Called again after every click.
     private func rowContent(slot: Int) -> HolderRowView.Content {
         let entry = entries[slot]
-        let overridden = isOverridden(entry.name, app: entry.app)
-        // Clicking adds or removes the whole app, so the hint names it.
-        let name = entry.app ?? entry.name
+        let overridden = isOverridden(entry)
         let hint = overridden
-            ? "The display sleeps anyway. Click to add \(name) to the allowed list."
-            : "Allowed to keep the display on. Click to remove \(name) from the allowed list."
+            ? "The display sleeps anyway. Click to add \(entry.name) to the allowed list."
+            : "Allowed to keep the display on. Click to remove \(entry.name) from the allowed list."
         return (title: entry.name, reason: entry.reason, hint: hint, overridden: overridden,
                 dimmed: false, icon: overridden ? rowIconOverridden : rowIconNotOverridden)
     }
 
     private func clickRow(slot: Int) {
         toggleOverride(entries[slot])
-        // New icon and text; the row stays where it is until the menu reopens. All rows are refreshed,
-        // because allowing an app also changes any other row that belongs to the same app.
+        // New icon and text; the row stays where it is until the menu reopens.
         for view in rowViews { view.reload() }
         settingsWindow?.refresh()   // if Settings is open, its list changes right away too
     }
@@ -484,17 +512,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
     }
 
-    /// Clicking a row adds it to (or removes it from) the allowed list. The list is by app, so
-    /// allowing one of Chrome's helpers allows Chrome.
+    /// Clicking a row adds it to (or removes it from) the allowed list. Also cleans up any
+    /// underlying helper process names that may have been saved earlier.
     private func toggleOverride(_ entry: HolderEntry) {
-        let owner = entry.name
         var allowed = respectedProcesses
         let before = allowed.count
         allowed.removeAll { name in
-            name.caseInsensitiveCompare(owner) == .orderedSame
-                || (entry.app.map { name.caseInsensitiveCompare($0) == .orderedSame } ?? false)
+            name.caseInsensitiveCompare(entry.name) == .orderedSame
+                || entry.owners.contains { name.caseInsensitiveCompare($0) == .orderedSame }
         }
-        if allowed.count == before { allowed.append(entry.app ?? owner) }
+        if allowed.count == before { allowed.append(entry.name) }
         respectedProcesses = allowed
     }
 
@@ -647,7 +674,6 @@ final class HolderRowView: NSView {
     private static let dimmedAlpha: CGFloat = 0.38   // how visible a greyed-out row is (lower = fainter)
     private static let iconLeft = MenuLayout.iconLeft   // where the icon's drawing starts
     private static let iconMaxWidth = MenuLayout.iconWidth   // the widest the icon's drawing can be
-    private static let traceDuration: TimeInterval = 0.5   // how long the icon takes to draw in, in seconds
 
     typealias Content = (title: String, reason: String, hint: String,
                          overridden: Bool, dimmed: Bool, icon: RowIcon?)
@@ -669,12 +695,13 @@ final class HolderRowView: NSView {
     private var overridden = false { didSet { needsDisplay = true } }
     private var icon: RowIcon?
 
-    // The animation when the icon changes: a front sweeps across the icon, from left to right when the item
-    // becomes overridden and from right to left when it stops being. See draw(_:).
+    // The animation when the icon changes: matches MenuBarIconAnimator's duration, delay,
+    // and constant-speed sweep so the menu row and menu bar icons move in sync. See draw(_:).
     private var hasLoaded = false
     private var previousIcon: RowIcon?
-    private var traceStart: Date?
+    private var traceStart: CFTimeInterval?
     private var traceLeftToRight = true
+    private var traceDisplayLink: CADisplayLink?
     private var traceTimer: Timer?
 
     private var dimmed = false { didSet { needsDisplay = true } }
@@ -693,6 +720,10 @@ final class HolderRowView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    deinit {
+        endTrace()
+    }
 
     func reload() {
         let c = content()
@@ -737,20 +768,19 @@ final class HolderRowView: NSView {
         if let icon {
             let centerY = iconCenterY
             if let progress = traceProgress, let old = previousIcon {
-                // A front sweeps across: from left to right when the item becomes overridden, from
-                // right to left when it stops being. Behind the front is the green line, drawn along
-                // its own path up to the front. Ahead of it is the red line, which is erased as the
-                // front passes (or drawn back in, from its right end, as the front returns).
+                // Mirrors MenuBarIconAnimator: the outgoing line clears linearly across the first
+                // half of the transition, then the incoming line traces in across the second half.
+                let span = 1 - MenuBarIconAnimator.incomingDelay
+                let outT = CGFloat(min(1, max(0, progress / span)))
+                let inT = CGFloat(min(1, max(0, (progress - MenuBarIconAnimator.incomingDelay) / span)))
+
                 let wave = traceLeftToRight ? icon : old
                 let line = traceLeftToRight ? old : icon
-                let drawn = traceLeftToRight ? progress : 1 - progress   // how much of the green line shows
-                let front = frontX(of: wave, fraction: drawn, centerY: centerY)
-                let lineXs = viewCenterline(of: line, in: iconRect(for: line, centerY: centerY)).map(\.x)
-                if let first = lineXs.first, let last = lineXs.last, last > first {
-                    let ahead = min(1, max(0, (last - front) / (last - first)))   // the part of the red line right of the front
-                    drawIcon(line, centerY: centerY, trace: (ahead, false))
-                }
-                drawIcon(wave, centerY: centerY, trace: (drawn, true))
+                let flatVisible = traceLeftToRight ? (1 - outT) : inT
+                let waveVisible = traceLeftToRight ? inT : (1 - outT)
+
+                if flatVisible > 0 { drawIcon(line, centerY: centerY, trace: (flatVisible, false)) }
+                if waveVisible > 0 { drawIcon(wave, centerY: centerY, trace: (waveVisible, true)) }
             } else {
                 drawIcon(icon, centerY: centerY)
             }
@@ -788,22 +818,6 @@ final class HolderRowView: NSView {
     private func viewCenterline(of icon: RowIcon, in rect: NSRect) -> [CGPoint] {
         let scale = rect.width / icon.image.size.width
         return icon.centerline.map { CGPoint(x: rect.minX + $0.x * scale, y: rect.minY + $0.y * scale) }
-    }
-
-    /// Where, left to right, the first `fraction` (0 to 1) of the icon's line ends.
-    private func frontX(of icon: RowIcon, fraction: CGFloat, centerY: CGFloat) -> CGFloat {
-        let points = viewCenterline(of: icon, in: iconRect(for: icon, centerY: centerY))
-        guard points.count > 1 else { return points.first?.x ?? 0 }
-        let lengths = (1..<points.count).map { hypot(points[$0].x - points[$0 - 1].x, points[$0].y - points[$0 - 1].y) }
-        var remaining = lengths.reduce(0, +) * min(1, max(0, fraction))
-        for i in 1..<points.count {
-            if remaining <= lengths[i - 1] {
-                let f = lengths[i - 1] > 0 ? remaining / lengths[i - 1] : 0
-                return points[i - 1].x + (points[i].x - points[i - 1].x) * f
-            }
-            remaining -= lengths[i - 1]
-        }
-        return points[points.count - 1].x
     }
 
     /// The first `progress` (0 to 1) of the icon's line, as a path in the row's coordinates, and how
@@ -865,29 +879,44 @@ final class HolderRowView: NSView {
         startTrace(from: old, leftToRight: leftToRight)
     }
 
-    /// How far along the trace is, from 0 to 1 (it starts fast and slows down), or nil when there isn't one.
-    private var traceProgress: CGFloat? {
+    /// Linear progress from 0 to 1 over `MenuBarIconAnimator.duration`, or nil when not animating.
+    private var traceProgress: Double? {
         guard let start = traceStart else { return nil }
-        let t = min(1, Date().timeIntervalSince(start) / Self.traceDuration)
-        return t >= 1 ? nil : CGFloat(1 - pow(1 - t, 3))
+        let t = (CACurrentMediaTime() - start) / MenuBarIconAnimator.duration
+        return t >= 1 ? nil : max(0, t)
     }
 
     private func startTrace(from old: RowIcon, leftToRight: Bool) {
+        endTrace()
         previousIcon = old
         traceLeftToRight = leftToRight
-        traceStart = Date()
-        traceTimer?.invalidate()
+        traceStart = CACurrentMediaTime()
         // .common, so it keeps running while the menu is open.
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            if self.traceProgress == nil { self.endTrace() }
-            self.needsDisplay = true
+        if let window {
+            let link = window.displayLink(target: self, selector: #selector(stepTrace(_:)))
+            link.add(to: .main, forMode: .common)
+            traceDisplayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+                self?.advanceTrace()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            traceTimer = timer
         }
-        RunLoop.main.add(timer, forMode: .common)
-        traceTimer = timer
+    }
+
+    @objc private func stepTrace(_ link: CADisplayLink) {
+        advanceTrace()
+    }
+
+    private func advanceTrace() {
+        if traceProgress == nil { endTrace() }
+        needsDisplay = true
     }
 
     private func endTrace() {
+        traceDisplayLink?.invalidate()
+        traceDisplayLink = nil
         traceTimer?.invalidate()
         traceTimer = nil
         traceStart = nil
@@ -1213,6 +1242,457 @@ struct RowIcon {
         let dropX = last >= first ? CGFloat(first + last + 1) / 2 / density : fallback.dropX
 
         return (visible, thickness, dropX)
+    }
+}
+
+/// Animates the menu bar icon between its active state (stepped wave) and waiting state
+/// (flat line). Only the line inside the screen moves; the monitor frame stays still.
+/// Both states come from the asset catalog symbols, so the line thickness, alignment, and
+/// template rendering match the resting icons exactly.
+final class MenuBarIconAnimator: NSObject {
+    static let duration: TimeInterval = 0.64
+    /// Fraction of the transition by which the incoming line trails the outgoing line,
+    /// so the outgoing line clears completely before the incoming line begins.
+    static let incomingDelay: Double = 0.5
+
+    /// An arc-length-parameterized polyline so a stroke tip moves at a constant speed
+    /// across straight segments and rounded corners alike.
+    private struct Polyline {
+        let points: [CGPoint]
+        let segmentLengths: [CGFloat]
+        let totalLength: CGFloat
+
+        init?(points rawPoints: [CGPoint]) {
+            var filtered: [CGPoint] = []
+            var lengths: [CGFloat] = []
+            for point in rawPoints {
+                if let last = filtered.last {
+                    let length = hypot(point.x - last.x, point.y - last.y)
+                    guard length > 0.0001 else { continue }
+                    lengths.append(length)
+                }
+                filtered.append(point)
+            }
+            let total = lengths.reduce(0, +)
+            guard filtered.count >= 2, total > 0 else { return nil }
+            self.points = filtered
+            self.segmentLengths = lengths
+            self.totalLength = total
+        }
+
+        func subPath(from startFraction: CGFloat, to endFraction: CGFloat) -> CGPath? {
+            let startDist = totalLength * min(1, max(0, startFraction))
+            let endDist = totalLength * min(1, max(0, endFraction))
+            guard endDist - startDist > 0.01 else { return nil }
+
+            let path = CGMutablePath()
+            var cursor: CGFloat = 0
+            var started = false
+
+            for i in 0..<segmentLengths.count {
+                let length = segmentLengths[i]
+                let next = cursor + length
+                if next <= startDist {
+                    cursor = next
+                    continue
+                }
+                if cursor >= endDist { break }
+
+                let a = points[i], b = points[i + 1]
+                let f0 = max(0, (startDist - cursor) / length)
+                let f1 = min(1, (endDist - cursor) / length)
+                let p0 = CGPoint(x: a.x + (b.x - a.x) * f0, y: a.y + (b.y - a.y) * f0)
+                let p1 = CGPoint(x: a.x + (b.x - a.x) * f1, y: a.y + (b.y - a.y) * f1)
+
+                if !started {
+                    path.move(to: p0)
+                    started = true
+                }
+                path.addLine(to: p1)
+                cursor = next
+            }
+            return started ? path : nil
+        }
+    }
+
+    private struct Geometry {
+        let emptyMonitor: NSImage
+        let scaledOn: NSImage
+        let scaledOff: NSImage
+        let screenRect: NSRect
+        let flatLine: Polyline
+        let waveLine: Polyline
+        let strokeWidth: CGFloat
+
+        /// Measures the screen interior and both line paths at the display's exact backing scale.
+        /// SF Symbols snap their vector outlines differently at 1x, 2x, and 4x, so building the
+        /// empty monitor at the live backing scale keeps the outer frame pixel-identical to rest.
+        static func measure(on: NSImage, off: NSImage, scale: Int) -> Geometry? {
+            guard on.size == off.size, on.size.width > 0, on.size.height > 0 else { return nil }
+            let density = CGFloat(max(1, scale))
+            let wide = Int(round(on.size.width * density))
+            let high = Int(round(on.size.height * density))
+            guard wide > 0, high > 0,
+                  let onRep = rasterize(on, wide: wide, high: high),
+                  let offRep = rasterize(off, wide: wide, high: high),
+                  let onPixels = onRep.bitmapData,
+                  let offPixels = offRep.bitmapData else { return nil }
+
+            // High enough to ignore faint bezel anti-aliasing differences while catching the
+            // opaque line (alpha ~255) over the translucent screen fill (alpha ~77).
+            let threshold = 64
+            var fMinX = wide, fMaxX = -1, fMinY = high, fMaxY = -1
+            var wMinX = wide, wMaxX = -1, wMinY = high, wMaxY = -1
+            for y in 0..<high {
+                for x in 0..<wide {
+                    let aOn = Int(onPixels[y * onRep.bytesPerRow + x * 4 + 3])
+                    let aOff = Int(offPixels[y * offRep.bytesPerRow + x * 4 + 3])
+                    if aOff - aOn > threshold {
+                        fMinX = min(fMinX, x); fMaxX = max(fMaxX, x)
+                        fMinY = min(fMinY, y); fMaxY = max(fMaxY, y)
+                    } else if aOn - aOff > threshold {
+                        wMinX = min(wMinX, x); wMaxX = max(wMaxX, x)
+                        wMinY = min(wMinY, y); wMaxY = max(wMaxY, y)
+                    }
+                }
+            }
+            guard fMaxX >= fMinX, wMaxX >= wMinX else { return nil }
+
+            // Sample the untouched screen row immediately below the lower wave, then walk left
+            // along the shared upper stub until it meets the left inner bezel.
+            let cleanRow = min(high - 1, wMaxY + 1)
+            guard cleanRow > wMaxY else { return nil }
+
+            var sMinX = min(fMinX, wMinX)
+            while sMinX > 0 {
+                let cleanAlpha = Int(onPixels[cleanRow * onRep.bytesPerRow + (sMinX - 1) * 4 + 3])
+                var stubAlpha = cleanAlpha
+                for y in fMinY...fMaxY {
+                    stubAlpha = max(stubAlpha, Int(onPixels[y * onRep.bytesPerRow + (sMinX - 1) * 4 + 3]))
+                }
+                if stubAlpha - cleanAlpha > 24 {
+                    sMinX -= 1
+                } else {
+                    break
+                }
+            }
+            let sMaxX = max(fMaxX, wMaxX)
+            guard sMaxX > sMinX else { return nil }
+
+            guard let emptyRep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: wide, pixelsHigh: high,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                  let emptyPixels = emptyRep.bitmapData else { return nil }
+            emptyRep.size = on.size
+
+            for y in 0..<high {
+                memcpy(emptyPixels + y * emptyRep.bytesPerRow,
+                       onPixels + y * onRep.bytesPerRow,
+                       wide * 4)
+            }
+            let clearTop = max(0, fMinY - 1)
+            let clearBottom = wMaxY
+            for y in clearTop...clearBottom {
+                for x in sMinX...sMaxX {
+                    memcpy(emptyPixels + y * emptyRep.bytesPerRow + x * 4,
+                           onPixels + cleanRow * onRep.bytesPerRow + x * 4,
+                           4)
+                }
+            }
+
+            func wrap(_ rep: NSBitmapImageRep) -> NSImage {
+                let image = NSImage(size: on.size)
+                image.addRepresentation(rep)
+                image.isTemplate = true
+                return image
+            }
+
+            func pointsRect(_ minX: Int, _ maxX: Int, _ minY: Int, _ maxY: Int) -> NSRect {
+                NSRect(x: CGFloat(minX) / density,
+                       y: CGFloat(high - 1 - maxY) / density,
+                       width: CGFloat(maxX - minX + 1) / density,
+                       height: CGFloat(maxY - minY + 1) / density)
+            }
+
+            let flatRect = pointsRect(fMinX, fMaxX, fMinY, fMaxY)
+            let waveRect = pointsRect(wMinX, wMaxX, wMinY, wMaxY)
+            let screenRect = pointsRect(sMinX, sMaxX, clearTop, clearBottom)
+
+            // Center of the vertical drop, measured across the middle row of the wave.
+            let midRow = (wMinY + wMaxY) / 2
+            var dropFirst = wide, dropLast = -1
+            for x in 0..<wide {
+                let aOn = Int(onPixels[midRow * onRep.bytesPerRow + x * 4 + 3])
+                let aOff = Int(offPixels[midRow * offRep.bytesPerRow + x * 4 + 3])
+                if aOn - aOff > threshold {
+                    dropFirst = min(dropFirst, x)
+                    dropLast = max(dropLast, x)
+                }
+            }
+            guard dropLast >= dropFirst else { return nil }
+
+            let screenLeft = screenRect.minX
+            let screenRight = screenRect.maxX
+            let strokeWidth = max(1, flatRect.height)
+            let upperY = flatRect.midY
+            let lowerY = waveRect.minY + strokeWidth / 2
+            let dropX = CGFloat(dropFirst + dropLast + 1) / 2 / density
+            let maxBendRadius = min(dropX - screenLeft, (upperY - lowerY) / 2)
+            let bendRadius = min(strokeWidth * 0.9, max(0, maxBendRadius))
+
+            var wavePoints = [CGPoint(x: screenLeft, y: upperY)]
+            if bendRadius > 0.1 {
+                let arcSteps = 6
+                let topCenterX = dropX - bendRadius
+                let topCenterY = upperY - bendRadius
+                for i in 0...arcSteps {
+                    let angle = (CGFloat.pi / 2) * (1 - CGFloat(i) / CGFloat(arcSteps))
+                    wavePoints.append(CGPoint(x: topCenterX + cos(angle) * bendRadius,
+                                              y: topCenterY + sin(angle) * bendRadius))
+                }
+                let bottomCenterX = dropX + bendRadius
+                let bottomCenterY = lowerY + bendRadius
+                for i in 0...arcSteps {
+                    let angle = CGFloat.pi + (CGFloat.pi / 2) * (CGFloat(i) / CGFloat(arcSteps))
+                    wavePoints.append(CGPoint(x: bottomCenterX + cos(angle) * bendRadius,
+                                              y: bottomCenterY + sin(angle) * bendRadius))
+                }
+            } else {
+                wavePoints.append(CGPoint(x: dropX, y: upperY))
+                wavePoints.append(CGPoint(x: dropX, y: lowerY))
+            }
+            wavePoints.append(CGPoint(x: screenRight, y: lowerY))
+
+            guard let flatLine = Polyline(points: [CGPoint(x: screenLeft, y: upperY),
+                                                   CGPoint(x: screenRight, y: upperY)]),
+                  let waveLine = Polyline(points: wavePoints) else { return nil }
+
+            return Geometry(emptyMonitor: wrap(emptyRep),
+                            scaledOn: wrap(onRep),
+                            scaledOff: wrap(offRep),
+                            screenRect: screenRect,
+                            flatLine: flatLine,
+                            waveLine: waveLine,
+                            strokeWidth: strokeWidth)
+        }
+
+        private static func rasterize(_ image: NSImage, wide: Int, high: Int) -> NSBitmapImageRep? {
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: wide, pixelsHigh: high,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+            rep.size = image.size
+            guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            image.draw(in: NSRect(origin: .zero, size: image.size))
+            context.flushGraphics()
+            NSGraphicsContext.restoreGraphicsState()
+            return rep
+        }
+    }
+
+    private let onImage: NSImage
+    private let offImage: NSImage
+    private let cacheLock = NSLock()
+    private var geometries: [Int: Geometry] = [:]
+    private let canAnimate: Bool
+
+    private var isActive: Bool?
+    private var currentFlatVisible: CGFloat = 0   // fraction anchored to the right bezel: [1 - visible, 1]
+    private var currentWaveVisible: CGFloat = 1   // fraction anchored to the left bezel:  [0, visible]
+    private var startFlatVisible: CGFloat = 0
+    private var startWaveVisible: CGFloat = 1
+    private var targetActive = true
+    private var startTime: CFTimeInterval = 0
+    private var outSpan: Double = 0
+    private var inDelay: Double = 0
+    private var inSpan: Double = 0
+    private var totalSpan: Double = 0
+    private var targetImage: NSImage?
+    private var onFrame: ((NSImage) -> Void)?
+    private var displayLink: CADisplayLink?
+    private var fallbackTimer: Timer?
+
+    init(on: NSImage, off: NSImage) {
+        self.onImage = on
+        self.offImage = off
+        let initialScale = max(1, Int(round(NSScreen.main?.backingScaleFactor ?? 2)))
+        if let measured = Geometry.measure(on: on, off: off, scale: initialScale) {
+            self.geometries[initialScale] = measured
+            self.canAnimate = true
+        } else {
+            self.canAnimate = false
+        }
+        super.init()
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func geometry(forScale scale: Int) -> Geometry? {
+        cacheLock.lock()
+        if let cached = geometries[scale] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        guard let measured = Geometry.measure(on: onImage, off: offImage, scale: scale) else {
+            return nil
+        }
+        cacheLock.lock()
+        geometries[scale] = measured
+        cacheLock.unlock()
+        return measured
+    }
+
+    /// Updates the icon state. The first call sets the initial image immediately without animating;
+    /// subsequent changes sweep the line inside the screen unless Reduce Motion is enabled.
+    func setActive(_ active: Bool, in window: NSWindow?, apply: @escaping (NSImage) -> Void) {
+        if active == isActive { return }
+        let isInitial = isActive == nil
+        isActive = active
+        let finalImage = active ? onImage : offImage
+        let targetFlat: CGFloat = active ? 0 : 1
+        let targetWave: CGFloat = active ? 1 : 0
+
+        stop()
+
+        guard !isInitial, canAnimate,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            currentFlatVisible = targetFlat
+            currentWaveVisible = targetWave
+            apply(finalImage)
+            return
+        }
+
+        let outStart = active ? currentFlatVisible : currentWaveVisible
+        let inStart = active ? currentWaveVisible : currentFlatVisible
+        let span = 1 - Self.incomingDelay
+        let gap = Self.incomingDelay - span
+
+        outSpan = span * Double(outStart)
+        inDelay = outStart > 0.001 ? max(0, outSpan + gap) : 0
+        inSpan = span * Double(1 - inStart)
+        totalSpan = max(outSpan, inDelay + inSpan)
+
+        guard totalSpan > 0.001 else {
+            currentFlatVisible = targetFlat
+            currentWaveVisible = targetWave
+            apply(finalImage)
+            return
+        }
+
+        startFlatVisible = currentFlatVisible
+        startWaveVisible = currentWaveVisible
+        targetActive = active
+        startTime = CACurrentMediaTime()
+        targetImage = finalImage
+        onFrame = apply
+
+        // .common mode so the menu bar icon animates smoothly even while the menu is open.
+        if let window {
+            let link = window.displayLink(target: self, selector: #selector(stepDisplayLink(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+                self?.advance()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            fallbackTimer = timer
+        }
+    }
+
+    @objc private func stepDisplayLink(_ link: CADisplayLink) {
+        advance()
+    }
+
+    private func advance() {
+        guard let finalImage = targetImage, let apply = onFrame else {
+            stop()
+            return
+        }
+        let u = (CACurrentMediaTime() - startTime) / Self.duration
+        if u >= totalSpan {
+            stop()
+            currentFlatVisible = targetActive ? 0 : 1
+            currentWaveVisible = targetActive ? 1 : 0
+            apply(finalImage)
+            return
+        }
+
+        // Linear progress (no easing) so both lines travel at a constant arc-length speed
+        // across the entire screen width, with the incoming line waiting until `inDelay`.
+        let outT = CGFloat(outSpan > 0 ? min(1, max(0, u / outSpan)) : 1)
+        let inT = CGFloat(inSpan > 0 ? min(1, max(0, (u - inDelay) / inSpan)) : 1)
+
+        if targetActive {
+            currentFlatVisible = startFlatVisible * (1 - outT)
+            currentWaveVisible = startWaveVisible + (1 - startWaveVisible) * inT
+        } else {
+            currentWaveVisible = startWaveVisible * (1 - outT)
+            currentFlatVisible = startFlatVisible + (1 - startFlatVisible) * inT
+        }
+
+        apply(renderFrame(flatVisible: currentFlatVisible,
+                          waveVisible: currentWaveVisible,
+                          fallback: finalImage,
+                          description: finalImage.accessibilityDescription))
+    }
+
+    private func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+        targetImage = nil
+        onFrame = nil
+    }
+
+    /// Draws one frame of the transition at the target display's exact backing scale: starts from
+    /// the empty monitor screen and clips the visible arc-length slice of each line using `.copy`
+    /// so the outer bezel never shifts and the translucent screen fill is never double-blended.
+    private func renderFrame(flatVisible: CGFloat, waveVisible: CGFloat,
+                             fallback: NSImage, description: String?) -> NSImage {
+        let image = NSImage(size: onImage.size, flipped: false) { [weak self] rect in
+            guard let self,
+                  let context = NSGraphicsContext.current?.cgContext else {
+                fallback.draw(in: rect)
+                return true
+            }
+            let scale = max(1, Int(round(abs(context.convertToDeviceSpace(CGSize(width: 1, height: 0)).width))))
+            guard let geometry = self.geometry(forScale: scale) else {
+                fallback.draw(in: rect)
+                return true
+            }
+
+            geometry.emptyMonitor.draw(in: rect)
+
+            func drawClipped(_ source: NSImage, along path: CGPath?) {
+                guard let path else { return }
+                context.saveGState()
+                context.clip(to: geometry.screenRect)
+                context.addPath(path)
+                context.setLineWidth(geometry.strokeWidth + 1.6)
+                context.setLineCap(.butt)
+                context.setLineJoin(.round)
+                context.replacePathWithStrokedPath()
+                context.clip()
+                source.draw(in: rect, from: .zero, operation: .copy, fraction: 1)
+                context.restoreGState()
+            }
+
+            drawClipped(geometry.scaledOff, along: geometry.flatLine.subPath(from: 1 - flatVisible, to: 1))
+            drawClipped(geometry.scaledOn, along: geometry.waveLine.subPath(from: 0, to: waveVisible))
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = description
+        return image
     }
 }
 
