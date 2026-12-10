@@ -1,2 +1,2 @@
 # Deassert
-Have your Mac sleep when you expect it to.
+Have your Mac's display turn off when you expect it to.
