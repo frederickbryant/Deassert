@@ -71,7 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Every row in the menu is a custom view (see MenuTextRow), so the text of all of them lines up and the
     // padding around the menu can be set in MenuLayout. The items below only hold those views.
-    private let emptyRow = MenuTextRow(title: "Nothing is keeping the display on", clickable: false)
+    private let emptyRow = MenuTextRow(title: "Nothing is asking to keep the display on", clickable: false)
     private let settingsRow = MenuTextRow(title: "Preferences")
     private let quitRow = MenuTextRow(title: "Quit")
     // Only shown when the list is empty. When there are rows it's hidden and the rows go right below it.
@@ -1826,7 +1826,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private static let topSpace: CGFloat = 187   // from the top of the window down to the top of the list (General tab)
     private static let aboutHeight: CGFloat = 418   // how tall the window is on the About tab
     /// The line under the name on the About tab.
-    private static let tagline = "Have your Mac sleep when you expect it to."
+    private static let tagline = "Have your Mac's display turn off when you expect it to."
 
     private let window: NSWindow
     private let tabBar = TabBarView()
