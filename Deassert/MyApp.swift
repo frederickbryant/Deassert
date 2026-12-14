@@ -172,8 +172,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                 eventType: CGEventType(rawValue: ~0)!)
     }
 
-    /// The Mac's own "turn display off" timer in minutes, read from `pmset -g` and cached for
-    /// 5 minutes. Returns nil if it's set to "never".
+    /// The Mac's own "turn display off" timer in minutes, read from `pmset -g`. Cached for up to
+    /// 5 minutes during a continuous idle stretch, and invalidated during active use, while the
+    /// display is asleep, or when opening the menu so Lock Screen changes take effect on the next
+    /// idle period. Returns nil if it's set to "never".
     private func systemLimitMinutes() -> Int? {
         // Cache hit, including a cached "never" (nil), so pmset isn't re-run on every check.
         // lastSystemLimitCheck starts at .distantPast, so the first call always reads it.
@@ -268,12 +270,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func tick() {
         // Cheapest check first: nothing to do if the display is already off.
-        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return }
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+            lastSystemLimitCheck = .distantPast
+            return
+        }
 
         updateIcon()
 
         let idle = idleSeconds()
-        guard idle >= 60 else { return }    // skip sleep checks during normal interactive use
+        if idle < 60 {
+            // Reset the cached Lock Screen timer during active use so any change in System Settings
+            // is picked up on the very next idle period without running pmset while you're working.
+            lastSystemLimitCheck = .distantPast
+            return
+        }
         // Respect the Mac's own settings: if its display timer is "Never", do nothing.
         guard let limit = systemLimitMinutes(),
               idle >= Double(limit * 60),
