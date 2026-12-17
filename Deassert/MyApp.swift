@@ -285,9 +285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         // Respect the Mac's own settings: if its display timer is "Never", do nothing.
-        // Wait 5 seconds past the deadline so macOS can turn the display off on its own first.
+        // Wait 6 seconds past the deadline so macOS can turn the display off on its own first.
         guard let limit = systemLimitMinutes(),
-              idle >= Double(limit * 60) + 5,
+              idle >= Double(limit * 60) + 6,
               Date().timeIntervalSince(lastSleepRequest) > 120 else { return }
         let assertions = currentAssertions()
         // Only step in when an overridden hold is actually keeping the display on, and nothing
