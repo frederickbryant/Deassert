@@ -48,16 +48,15 @@ You only need to do this once—future updates install automatically from inside
 
 ## How to Use
 
-1. **Open it and let it run** — Deassert lives in your menu bar and makes sure your display turns off on schedule based on **System Settings › Lock Screen**.
-2. **Add apps to your allowed list** — Open **Preferences** to add apps like browsers, video players, or call apps ahead of time so they can still keep your screen awake when needed, or click any app directly in the menu while it's running to toggle it.
-3. **Check status at a glance** — The menu bar icon shows whether Deassert is actively overriding holds or whether an allowed app is keeping the display on. Click the icon to see every app currently holding a display assertion (**green** = overridden, **red** = allowed), and hover any row to inspect the exact assertion reason—including which background helper inside an app bundle triggered it.
+1. **Open it and let it run** — Deassert sits in your menu bar and overrides apps trying to keep your display awake, so your screen turns off on schedule based on **System Settings › Lock Screen**.
+2. **Add apps to your allowed list** — Open **Preferences** to add apps like browsers, video players, or call apps ahead of time so they can still keep your screen awake when needed, or click any app directly in the menu while it's running to add or remove it.
+3. **Check status at a glance** — The menu bar icon shows a stepped trace when Deassert is active and a flat line when an allowed app is keeping the display on. Click it to see every app currently asking to keep your screen awake (**green** = overridden, **red** = allowed), and hover any row to see the exact assertion reason—including which background helper inside an app triggered it.
 
 ## How It Works
 
-1. **Reads your Lock Screen timer** — Checks your *"Turn display off when inactive"* setting from **System Settings › Lock Screen** (via `pmset -g`). If it is set to *Never*, Deassert does nothing.
-2. **Waits until you're idle** — Polls macOS's built-in HID idle timer (`CGEventSource`) every 3 seconds with timer coalescing so it stays light on CPU and battery. Any keyboard, mouse, or trackpad input resets the idle timer.
-3. **Checks what's keeping the display on** — Once your Lock Screen timeout has elapsed, queries IOKit (`IOPMCopyAssertionsByProcess`) directly with zero subprocess overhead—the same assertions shown by `pmset -g assertions`—and maps helper processes back to their parent `.app` bundle.
-4. **Checks your allowed list** — If any active display assertion belongs to an app on your allowed list, Deassert leaves the display alone. Otherwise, it puts the display to sleep via `pmset displaysleepnow`.
+1. **Checks your Lock Screen setting** — Deassert reads your *"Turn display off when inactive"* time from **System Settings › Lock Screen**. If you have it set to *Never*, it does nothing.
+2. **Waits until you're past that limit** — Using macOS's built-in idle timer, it waits until you haven't touched your keyboard, mouse, or trackpad for that full time—plus a few extra seconds so your Mac can turn the screen off normally first.
+3. **Overrides anything you haven't allowed** — If the display is still on, Deassert checks what's keeping it awake. If an app on your allowed list is holding it on, it leaves the screen alone. If something else is, it turns the display off.
 
 > **Note:** Deassert only turns off your **display**—your Mac itself continues to follow its own system sleep settings. (If you're looking for an app that keeps your Mac asleep once it goes to sleep, check out [Benzo](https://benzo.work).)
 

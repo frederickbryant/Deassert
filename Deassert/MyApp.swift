@@ -285,11 +285,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         // Respect the Mac's own settings: if its display timer is "Never", do nothing.
+        // Wait 5 seconds past the deadline so macOS can turn the display off on its own first.
         guard let limit = systemLimitMinutes(),
-              idle >= Double(limit * 60),
+              idle >= Double(limit * 60) + 5,
               Date().timeIntervalSince(lastSleepRequest) > 120 else { return }
-        // If something we haven't overridden is keeping the display on, wait and re-check.
-        if !displaySleepHolders(currentAssertions()).isEmpty { return }
+        let assertions = currentAssertions()
+        // Only step in when an overridden hold is actually keeping the display on, and nothing
+        // allowed (nor macOS's own powerd timer) is still holding it awake.
+        guard assertions.contains(where: { isOverridden($0.owner, app: $0.app) }),
+              displaySleepHolders(assertions).isEmpty else { return }
         lastSleepRequest = Date()
         _ = run("/usr/bin/pmset", ["displaysleepnow"])
     }
