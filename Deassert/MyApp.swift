@@ -98,6 +98,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // Whether Deassert shows its icon in the macOS menu bar. On by default; when turned off, Deassert
+    // runs silently in the background and opening Deassert.app again brings up Preferences.
+    private var showMenuBarIcon: Bool {
+        get { defaults.object(forKey: "showMenuBarIcon") as? Bool ?? true }
+        set {
+            defaults.set(newValue, forKey: "showMenuBarIcon")
+            statusItem?.isVisible = newValue
+            if newValue {
+                updateIcon()
+            } else {
+                menuBarIconAnimator?.reset()
+            }
+        }
+    }
+
     // Made the first time Settings is opened, and kept so its list can follow clicks in the menu.
     private var settingsWindow: SettingsWindow?
     private var settings: SettingsWindow {
@@ -108,6 +123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.activateApp()
                 self.updaterController.checkForUpdates(nil)
             },
+            onQuit: { NSApp.terminate(nil) },
+            getShowMenuBarIcon: { [unowned self] in self.showMenuBarIcon },
+            setShowMenuBarIcon: { [unowned self] in self.showMenuBarIcon = $0 },
             getAllowed: { [unowned self] in self.respectedProcesses },
             setAllowed: { [unowned self] in self.respectedProcesses = $0 })
         settingsWindow = created
@@ -115,6 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        setupMainMenu()
+
         updaterController = SPUStandardUpdaterController(
             startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
 
@@ -126,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Square item that matches the menu bar's thickness.
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.imageScaling = .scaleProportionallyDown
+        statusItem.isVisible = showMenuBarIcon
         updateIcon()
 
         let menu = NSMenu()
@@ -162,6 +183,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.updateIcon()
             }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return true
+    }
+
+    /// Minimal hidden menu bar for an `.accessory` app so standard shortcuts (⌘Q, ⌘W, ⌘,, and Edit
+    /// commands inside sheets/panels) work while Preferences is open.
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let prefs = NSMenuItem(title: "Preferences…", action: #selector(showSettings), keyEquivalent: ",")
+        prefs.target = self
+        appMenu.addItem(prefs)
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Deassert", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let fileItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileItem.submenu = fileMenu
+        mainMenu.addItem(fileItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     // MARK: - Core logic
@@ -381,7 +440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         max(rowIconOverridden?.visible.height ?? 0, rowIconNotOverridden?.visible.height ?? 0)
 
     private func updateIcon(_ assertions: [Assertion]? = nil) {
-        guard let button = statusItem?.button else { return }
+        guard showMenuBarIcon, let button = statusItem?.button else { return }
         let isAllowedHolding = !respectedProcesses.isEmpty
             && hasAllowedDisplayHold(assertions ?? currentAssertions())
         if let animator = menuBarIconAnimator {
@@ -1658,6 +1717,12 @@ final class MenuBarIconAnimator: NSObject {
                           description: finalImage.accessibilityDescription))
     }
 
+    /// Stops any running animation and clears cached state so re-showing the icon sets it immediately.
+    func reset() {
+        stop()
+        isActive = nil
+    }
+
     private func stop() {
         displayLink?.invalidate()
         displayLink = nil
@@ -1837,7 +1902,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private static let maxRows = 15      // and grows to this many rows (less on a small screen), then scrolls
     private static let margin: CGFloat = 20
     private static let listWidth: CGFloat = 400
-    private static let topSpace: CGFloat = 187   // from the top of the window down to the top of the list (General tab)
+    private static let topSpace: CGFloat = 228   // from the top of the window down to the top of the list (General tab)
     private static let aboutHeight: CGFloat = 418   // how tall the window is on the About tab
     /// The line under the name on the About tab.
     private static let tagline = "Have your Mac's display turn off when you expect it to."
@@ -1848,8 +1913,11 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var generalViews: [NSView] = []   // what the General tab shows
     private var aboutViews: [NSView] = []     // what the About tab shows
     private let launchSwitch = GreenSwitch()
+    private let menuBarIconSwitch = GreenSwitch()
     private let autoUpdatesSwitch = GreenSwitch()
     private let checkUpdatesButton = NSButton()
+    private let quitButton = NSButton()
+    private var bottomSpace: CGFloat = 58     // from the bottom of the window up to the bottom of the list (General tab)
     private let table = NSTableView()
     private let scroll = NSScrollView()
     private let listBox = RoundedListBox(frame: .zero)
@@ -1861,16 +1929,25 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     private let updater: SPUUpdater
     private let onCheckForUpdates: () -> Void
+    private let onQuit: () -> Void
+    private let getShowMenuBarIcon: () -> Bool
+    private let setShowMenuBarIcon: (Bool) -> Void
     private let getAllowed: () -> [String]
     private let setAllowed: ([String]) -> Void
     private var allowed: [String] = []
 
     init(updater: SPUUpdater,
          onCheckForUpdates: @escaping () -> Void,
+         onQuit: @escaping () -> Void,
+         getShowMenuBarIcon: @escaping () -> Bool,
+         setShowMenuBarIcon: @escaping (Bool) -> Void,
          getAllowed: @escaping () -> [String],
          setAllowed: @escaping ([String]) -> Void) {
         self.updater = updater
         self.onCheckForUpdates = onCheckForUpdates
+        self.onQuit = onQuit
+        self.getShowMenuBarIcon = getShowMenuBarIcon
+        self.setShowMenuBarIcon = setShowMenuBarIcon
         self.getAllowed = getAllowed
         self.setAllowed = setAllowed
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 488),
@@ -1887,6 +1964,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// Brings the window forward with the current settings.
     func show() {
         refreshLaunchState()
+        menuBarIconSwitch.setOn(getShowMenuBarIcon())
         refreshUpdateState()
         allowed = getAllowed().sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         reloadList()
@@ -1925,8 +2003,9 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
         // The options: a rounded box with a switch on the right of each row, like System Settings.
         launchSwitch.onChange = { [weak self] _ in self?.launchAtLoginChanged() }
+        menuBarIconSwitch.onChange = { [weak self] isOn in self?.setShowMenuBarIcon(isOn) }
 
-        let optionsCard = RoundedListBox(frame: NSRect(x: Self.margin, y: 0, width: width, height: 40),
+        let optionsCard = RoundedListBox(frame: NSRect(x: Self.margin, y: 0, width: width, height: 81),
                                          backgroundColor: Theme.cardBackground)
         func addOption(_ title: String, _ toggle: GreenSwitch, to card: NSView, y: CGFloat) {   // each row is 40 tall
             let label = NSTextField(labelWithString: title)
@@ -1937,7 +2016,13 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             card.addSubview(label)
             card.addSubview(toggle)
         }
-        addOption("Launch at login", launchSwitch, to: optionsCard, y: 0)
+        addOption("Launch at login", launchSwitch, to: optionsCard, y: 41)
+
+        let optionsDivider = NSBox(frame: NSRect(x: 14, y: 40, width: width - 28, height: 1))
+        optionsDivider.boxType = .separator
+        optionsCard.addSubview(optionsDivider)
+
+        addOption("Show menu bar icon", menuBarIconSwitch, to: optionsCard, y: 0)
 
         let listTitle = NSTextField(labelWithString: "Allowed to keep the display on")
         listTitle.font = .boldSystemFont(ofSize: 13)
@@ -2005,9 +2090,24 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let copyrightLabel = centered((info?["NSHumanReadableCopyright"] as? String) ?? "",
                                       size: 11, color: .secondaryLabelColor, height: 14)
 
+        // Quit button below the list on the General tab, for quitting when the menu bar icon is hidden.
+        quitButton.title = "Quit"
+        quitButton.bezelStyle = .push
+        quitButton.controlSize = .regular
+        quitButton.font = .systemFont(ofSize: 13)
+        quitButton.target = self
+        quitButton.action = #selector(quitClicked)
+        quitButton.sizeToFit()
+        let quitInsets = quitButton.alignmentRectInsets
+        let quitVisualWidth = quitButton.frame.width - quitInsets.left - quitInsets.right
+        let quitVisualHeight = quitButton.frame.height - quitInsets.top - quitInsets.bottom
+        let quitVisualX = Self.margin + width - quitVisualWidth
+        quitButton.frame.origin = NSPoint(x: quitVisualX - quitInsets.left, y: Self.margin - quitInsets.bottom)
+        bottomSpace = (Self.margin + quitVisualHeight + 14).rounded()
+
         // How far each one sits below the top edge of the window (the y of its bottom edge is height - this).
         pinned = [(tabsHolder, 52),
-                  (optionsCard, 108), (listTitle, 147), (listNote, 179),
+                  (optionsCard, 149), (listTitle, 188), (listNote, 220),
                   (aboutIcon, 172), (nameLabel, 208), (versionLabel, 228), (taglineLabel, 258),
                   (updatesCard, 358), (copyrightLabel, 392)]
         // While the window changes height, these move with it by themselves (the pinned views stay a fixed
@@ -2016,7 +2116,7 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         for (view, _) in pinned { view.autoresizingMask = [.minYMargin] }
         listBox.autoresizingMask = [.height]
         scroll.autoresizingMask = [.width, .height]
-        generalViews = [optionsCard, listTitle, listNote, listBox]
+        generalViews = [optionsCard, listTitle, listNote, listBox, quitButton]
         aboutViews = [aboutIcon, nameLabel, versionLabel, taglineLabel, updatesCard, copyrightLabel]
 
         // The list: a rounded box with the rows on top and a bar with + and - at the bottom.
@@ -2068,11 +2168,11 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// fewer than minRows or more than maxRows rows (or what fits on the screen).
     private func contentHeight(general: Bool) -> CGFloat {
         let screen = (window.screen ?? NSScreen.main)?.visibleFrame
-        let fits = Int(((screen?.height ?? 800) - Self.topSpace - Self.margin - Self.barHeight - 1 - 40) / Self.rowHeight)
+        let fits = Int(((screen?.height ?? 800) - Self.topSpace - bottomSpace - Self.barHeight - 1 - 40) / Self.rowHeight)
         let cap = max(4, min(Self.maxRows, fits))
         let rows = min(max(allowed.count, Self.minRows), cap)
         let listHeight = CGFloat(rows) * Self.rowHeight + Self.barHeight + 1
-        return general ? Self.topSpace + listHeight + Self.margin : Self.aboutHeight
+        return general ? Self.topSpace + listHeight + bottomSpace : Self.aboutHeight
     }
 
     /// The window's current content height.
@@ -2094,8 +2194,8 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// distance below the top edge, and the list takes whatever room is left.
     private func applyLayout(height: CGFloat) {
         for (view, fromTop) in pinned { view.frame.origin.y = height - fromTop }
-        let listHeight = max(Self.barHeight + 1, height - Self.topSpace - Self.margin)
-        listBox.frame = NSRect(x: Self.margin, y: Self.margin, width: Self.listWidth, height: listHeight)
+        let listHeight = max(Self.barHeight + 1, height - Self.topSpace - bottomSpace)
+        listBox.frame = NSRect(x: Self.margin, y: bottomSpace, width: Self.listWidth, height: listHeight)
         let scrollHeight = listHeight - Self.barHeight - 1
         scroll.frame = NSRect(x: 0, y: Self.barHeight + 1, width: Self.listWidth, height: scrollHeight)
         emptyNote.frame = NSRect(x: 0, y: Self.barHeight + 1 + (scrollHeight - 17) / 2, width: Self.listWidth, height: 17)
@@ -2285,6 +2385,10 @@ final class SettingsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     @objc private func checkForUpdatesClicked() {
         onCheckForUpdates()
+    }
+
+    @objc private func quitClicked() {
+        onQuit()
     }
 
     private func launchAtLoginChanged() {

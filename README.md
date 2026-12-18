@@ -48,7 +48,7 @@ You only need to do this once—future updates install automatically from inside
 
 ## How to Use
 
-1. **Open it and let it run** — Deassert sits in your menu bar and overrides apps trying to keep your display awake, so your screen turns off on schedule based on **System Settings › Lock Screen**.
+1. **Open it and let it run** — Deassert sits in your menu bar and overrides apps trying to keep your display awake, so your screen turns off on schedule based on **System Settings › Lock Screen**. You can also hide the menu bar icon in **Preferences** to let it run completely out of sight.
 2. **Add apps to your allowed list** — Open **Preferences** to add apps like browsers, video players, or call apps ahead of time so they can still keep your screen awake when needed, or click any app directly in the menu while it's running to add or remove it.
 3. **Check status at a glance** — The menu bar icon shows a stepped trace when Deassert is active and a flat line when an allowed app is keeping the display on. Click it to see every app currently asking to keep your screen awake (**green** = overridden, **red** = allowed), and hover any row to see the exact assertion reason—including which background helper inside an app triggered it.
 
